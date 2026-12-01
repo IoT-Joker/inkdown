@@ -23,18 +23,13 @@ const cursorLabel = computed(() => {
   return t('status.line', { n: anchor.line + 1 })
 })
 
-const viewLabel = computed(() => {
-  if (state.viewMode === 'source') return t('status.source')
-  if (state.viewMode === 'split') return t('view.splitPreview')
-  // 所见即所得下分两种状态：可编辑 / 只读阅读
-  return state.readingMode ? t('status.reading') : t('status.wysiwyg')
-})
+const renderedLabel = computed(() => tab.value?.readingMode ? t('status.reading') : t('status.wysiwyg'))
 </script>
 
 <template>
   <footer class="status-bar">
     <div class="status-left">
-      <button v-if="state.viewMode === 'wysiwyg'" class="status-btn reading-back" :disabled="!state.readingCanGoBack"
+      <button v-if="state.viewMode === 'wysiwyg'" class="status-btn reading-back" :disabled="!state.readingMode || !state.readingCanGoBack"
         :title="`${t('reading.back')} · Alt+←`" @click="executeCommand('reading:back')">← {{ t('reading.back') }}</button>
       <span class="status-item">{{ savedLabel }}</span>
       <span v-if="tab?.filePath" class="status-item path" :title="tab.filePath">
@@ -47,18 +42,19 @@ const viewLabel = computed(() => {
           所见即所得按钮：已在所见即所得时点击切换编辑 / 阅读，
           在其它视图时点击先回到所见即所得。
         -->
-        <button class="status-btn" :class="{ on: state.viewMode === 'wysiwyg' }"
+        <button class="status-btn" :class="{ on: state.viewMode === 'wysiwyg' }" :aria-pressed="state.viewMode === 'wysiwyg'"
           :title="state.viewMode === 'wysiwyg'
             ? (state.readingMode ? t('view.readingToEditHint') : t('view.editToReadingHint'))
             : undefined"
           @click="state.viewMode === 'wysiwyg'
             ? executeCommand('view:toggleReading')
             : (state.viewMode = 'wysiwyg')">
-          {{ viewLabel }}
+          <svg v-if="tab?.readingMode" aria-hidden="true" viewBox="0 0 16 16"><path d="M8 4c-1.5-1-4-1.5-6-1v9c2-.5 4.5 0 6 1 1.5-1 4-1.5 6-1V3c-2-.5-4.5 0-6 1Zm0 0v9"/></svg>
+          {{ renderedLabel }}
         </button>
-        <button class="status-btn source-preview-toggle" :class="{ on: state.viewMode === 'split' }"
+        <button class="status-btn source-preview-toggle" :class="{ on: state.viewMode === 'split' }" :aria-pressed="state.viewMode === 'split'"
           @click="state.viewMode = 'split'">{{ t('view.splitPreview') }}</button>
-        <button class="status-btn" :class="{ on: state.viewMode === 'source' }"
+        <button class="status-btn" :class="{ on: state.viewMode === 'source' }" :aria-pressed="state.viewMode === 'source'"
           @click="state.viewMode = 'source'">{{ t('status.source') }}</button>
       </div>
       <button v-if="state.viewMode === 'wysiwyg'" class="status-btn columns-toggle"
@@ -163,7 +159,10 @@ const viewLabel = computed(() => {
 </style>
 
 <style scoped>
-.view-switch { display: flex; gap: 1px; padding: 2px; border: 1px solid var(--ty-border); border-radius: 5px; }
-.view-switch .status-btn { padding: 1px 6px; }
+.view-switch { display: inline-flex; align-items: stretch; gap: 2px; padding: 2px; border-radius: 6px; background: var(--ty-hover); }
+.view-switch .status-btn { min-height: 18px; padding: 1px 8px; border-radius: 4px; white-space: nowrap; }
+.view-switch .status-btn.on { background: var(--ty-bg); color: var(--ty-text); font-weight: 600; box-shadow: 0 0 0 1px var(--ty-border); }
+.view-switch svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-linejoin: round; }
+.status-btn:focus-visible { outline: 2px solid var(--ty-accent); outline-offset: -1px; }
 @media (max-width: 800px) { .status-right { gap: 3px; } .status-item.path { max-width: 25vw; } }
 </style>

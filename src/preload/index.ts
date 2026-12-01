@@ -1,8 +1,12 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import type { ExportFileOptions, ExportOptions, ExportPreviewResult, ExportPreviewPage } from '../shared/exportOptions'
+import type { RecoveryChange, RecoveryList } from '../shared/recoveryTypes'
+import type { ExportFileOptions, ExportOptions, ExportPreviewLayout, ExportPreviewPage } from '../shared/exportOptions'
 
 /** 暴露给渲染进程的桥接 API。渲染层只通过它访问文件系统与原生能力。 */
 const api = {
+  readRecovery: (legacy: string | null): Promise<RecoveryList> => ipcRenderer.invoke('recovery:list', legacy),
+  writeRecovery: (changes: RecoveryChange[]): Promise<string[]> => ipcRenderer.invoke('recovery:write', changes),
+  finishRecovery: (changes: RecoveryChange[]): string[] | null => ipcRenderer.sendSync('recovery:finish', changes),
   readFile: (filePath: string) => ipcRenderer.invoke('fs:readFile', filePath),
   writeFile: (filePath: string, content: string, expectedContent?: string) =>
     ipcRenderer.invoke('fs:writeFile', filePath, content, expectedContent),
@@ -50,14 +54,20 @@ const api = {
   isFullScreen: () => ipcRenderer.invoke('window:isFullScreen'),
   toggleDevTools: () => ipcRenderer.invoke('window:toggleDevTools'),
 
-  previewExport: (html: string, options: ExportOptions): Promise<ExportPreviewResult> =>
-    ipcRenderer.invoke('app:previewExport', html, options),
+  beginExportPreview: (html: string): Promise<string> =>
+    ipcRenderer.invoke('app:beginExportPreview', html),
 
-  previewExportPage: (pdf: Uint8Array, page: number): Promise<ExportPreviewPage> =>
-    ipcRenderer.invoke('app:previewExportPage', pdf, page),
+  previewExport: (sessionId: string, options: ExportOptions): Promise<ExportPreviewLayout> =>
+    ipcRenderer.invoke('app:previewExport', sessionId, options),
 
-  releaseExportPreview: (): Promise<void> =>
-    ipcRenderer.invoke('app:releaseExportPreview'),
+  previewExportPage: (sessionId: string, layoutId: string, page: number): Promise<ExportPreviewPage> =>
+    ipcRenderer.invoke('app:previewExportPage', sessionId, layoutId, page),
+
+  saveExportPreview: (sessionId: string, layoutId: string, defaultName: string): Promise<boolean> =>
+    ipcRenderer.invoke('app:saveExportPreview', sessionId, layoutId, defaultName),
+
+  releaseExportPreview: (sessionId: string): Promise<void> =>
+    ipcRenderer.invoke('app:releaseExportPreview', sessionId),
 
   exportPdf: (filePath: string, html: string, options?: ExportFileOptions): Promise<boolean> =>
     ipcRenderer.invoke('app:exportPdf', filePath, html, options),

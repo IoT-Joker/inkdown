@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { getActiveTab, isDirty, state, closeTab, tabLabel, moveTab } from '../store'
 import { displayShortcutFor, executeCommand } from '../composables/useCommands'
 import { useFile } from '../composables/useFile'
@@ -7,6 +7,25 @@ import { useI18n } from '../composables/useI18n'
 
 const { t } = useI18n()
 const tabs = computed(() => state.tabs)
+const list = ref<HTMLElement | null>(null)
+watch(() => state.activeId, () => {
+  nextTick(() => list.value?.querySelector('[aria-selected="true"]')?.closest('.tab')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }))
+})
+
+function navigateTab(event: KeyboardEvent, index: number): void {
+  const last = tabs.value.length - 1
+  const destination = { ArrowLeft: (index + last) % (last + 1), ArrowRight: (index + 1) % (last + 1), Home: 0, End: last }[event.key]
+  if (destination === undefined || event.altKey || event.ctrlKey || event.metaKey) return
+  event.preventDefault()
+  state.activeId = tabs.value[destination].id
+  nextTick(() => list.value?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus({ preventScroll: true }))
+}
+const restoring = ref(false)
+async function restoreMore(): Promise<void> {
+  if (restoring.value) return
+  restoring.value = true
+  try { await useFile().restoreMoreTabs() } finally { restoring.value = false }
+}
 
 /** 正在拖拽的标签 id；null 表示没有拖拽。 */
 const draggingId = ref<string | null>(null)
@@ -69,9 +88,9 @@ function resetDrag(): void {
 
 <template>
   <div class="tab-bar">
-    <div class="tab-list">
+    <div ref="list" class="tab-list" role="tablist" :aria-label="t('tab.documents')">
       <div
-        v-for="tab in tabs"
+        v-for="(tab, index) in tabs"
         :key="tab.id"
         class="tab"
         :class="{
@@ -89,17 +108,23 @@ function resetDrag(): void {
         @drop="onDrop(tab.id, $event)"
         @dragend="onDragEnd"
       >
-        <span class="tab-title">{{ tabLabel(tab) }}</span>
+        <button class="tab-title" role="tab" :id="'tab-button-' + tab.id" aria-controls="document-panel"
+          :aria-selected="tab.id === state.activeId" :tabindex="tab.id === state.activeId ? 0 : -1"
+          @keydown="navigateTab($event, index)">{{ tabLabel(tab) }}</button>
         <button class="tab-close" :title="`${t('tab.close')} (${displayShortcutFor('file:closeTab')})`" @click="onClose(tab.id, $event)">×</button>
       </div>
     </div>
+    <button v-if="state.deferredSessionFiles.length" class="tab-restore" :disabled="restoring"
+      @click="restoreMore">{{ t('session.restoreMore', { count: state.deferredSessionFiles.length }) }}</button>
     <button class="tab-new" :title="`${t('tab.new')} (${displayShortcutFor('file:new')})`" @click="executeCommand('file:new')">+</button>
     <button
-      class="tab-settings"
+      class="tab-settings" :aria-label="t('tab.settings')"
       :title="`${t('tab.settings')} (${displayShortcutFor('app:preferences')})`"
       @click="executeCommand('app:preferences')"
     >
-      ⚙
+      <svg aria-hidden="true" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+        <path d="M3 5h8m4 0h2M3 10h2m4 0h8M3 15h6m4 0h4"/><circle cx="13" cy="5" r="2"/><circle cx="7" cy="10" r="2"/><circle cx="11" cy="15" r="2"/>
+      </svg>
     </button>
   </div>
 </template>
@@ -163,6 +188,16 @@ function resetDrag(): void {
 }
 .tab-title {
   flex: 1;
+  align-self: stretch;
+  min-width: 0;
+  border: 0;
+  padding: 0 2px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  white-space: nowrap;
+  text-align: start;
+  cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -187,6 +222,19 @@ function resetDrag(): void {
   background: var(--ty-hover-strong);
   opacity: 1;
 }
+.tab-restore {
+  flex: none;
+  align-self: center;
+  margin-inline: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--ty-border);
+  border-radius: 5px;
+  color: var(--ty-text);
+  background: var(--ty-bg);
+  cursor: pointer;
+}
+.tab-restore:hover { background: var(--ty-hover); }
+.tab-bar button:focus-visible { outline: 2px solid var(--ty-accent); outline-offset: -2px; }
 .tab-new {
   flex: none;
   width: 32px;

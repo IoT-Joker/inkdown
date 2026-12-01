@@ -126,7 +126,7 @@ async function renderHtmlPdf(html: string, input?: unknown, allowResourceFailure
       headerTemplate: '<span></span>',
       footerTemplate: '<div style="width:100%;text-align:center;font-size:9pt;color:#57606a"><span class="pageNumber"></span></div>'
     })
-    return { pdf: new Uint8Array(pdf), issues }
+    return { pdf, issues }
   }, { options, allowResourceFailures })
 }
 

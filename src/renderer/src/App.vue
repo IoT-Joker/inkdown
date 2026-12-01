@@ -20,9 +20,10 @@ import {
   persistShortcutOverrides,
   registerGlobalCommands
 } from './composables/useCommands'
-import { useFile } from './composables/useFile'
+import { useFile, pathKey } from './composables/useFile'
 import { useI18n, initLocale } from './composables/useI18n'
-import { loadSettings, loadRecent, loadSession, persistSession, loadRecovery, persistRecovery, clearRecovery, settings, state, getActiveTab, isDirty, createTab, hasUnsavedTabs, tabLabel } from './store'
+import { loadSettings, loadRecent, loadSession, persistSession, settings, state, getActiveTab, isDirty, createTab, hasUnsavedTabs, tabLabel } from './store'
+import { restoreRecovery, persistRecovery, finishRecovery } from './store/recovery'
 
 const { openPath, restoreSessionFiles, refreshWorkspace, saveTab, saveAll, openFolder } = useFile()
 const editorRef = ref<InstanceType<typeof EditorHost> | null>(null)
@@ -92,12 +93,15 @@ function onMenuCommand(id: string): void {
 }
 
 function onBeforeUnload(e: BeforeUnloadEvent): void {
-  if (state.quitConfirmed) {
-    if (!window.inkdown.skipSessionPersist) clearRecovery()
-    return
+  // 恢复记录的两条收尾路径：
+  // - 已确认退出 / 没有未保存改动 → finishRecovery（同步屏障，Electron 的
+  //   beforeunload 不能 await，只有这条路径走同步 IPC）
+  // - 还有未保存改动 → 异步补一次 persistRecovery，让下次启动还能恢复
+  if (!window.inkdown.skipSessionPersist) {
+    if (state.quitConfirmed || !hasUnsavedTabs()) finishRecovery(state.quitConfirmed)
+    else void persistRecovery()
   }
-  if (!window.inkdown.skipSessionPersist) persistRecovery()
-  if (hasUnsavedTabs()) {
+  if (!state.quitConfirmed && hasUnsavedTabs()) {
     e.preventDefault()
     e.returnValue = ''
   }
@@ -137,6 +141,11 @@ onMounted(async () => {
     outline: () => state.outline,
     /** 大纲中高亮的「当前章节」下标（供测试验证跟随滚动）。 */
     outlineActiveIndex: () => state.outlineActiveIndex,
+    /** 切换侧栏页签（供测试进入大纲页——高亮只在可见的大纲页计算）。 */
+    setSidebarTab: (tab: string) => {
+      state.sidebarVisible = true
+      state.sidebarTab = tab as typeof state.sidebarTab
+    },
     /** 当前是否处于只读阅读态（与 viewMode 独立）。 */
     readingMode: () => state.readingMode,
     /**
@@ -186,11 +195,27 @@ onMounted(async () => {
 
   // 文件关联：双击 .md 时系统把路径作为启动参数传给主进程，
   // 主进程解析后由这里取用（不能读 window.process.argv —— 打包后渲染层是隔离的）
+  const openRequestedFile = async (path: string): Promise<void> => {
+    try {
+      await openPath(path)
+    } catch (error) {
+      state.notice = { text: t('file.openFailed', { name: path, error: String(error) }) }
+    }
+  }
+  // 应用已在运行时用户又双击了文件：主进程转发过来，直接打开
+  const offOpenFile = window.inkdown.onOpenFile((path) => {
+    void openRequestedFile(path)
+  })
+
   const fileArg = await window.inkdown.takePendingFile()
   // 自动化测试需要干净的初始状态，此时不恢复上次会话
   const skipRestore = !!window.inkdown.skipSessionRestore
   if (fileArg) {
-    await openPath(fileArg)
+    // 因双击文件而启动时，上次会话的标签不立即打开，但路径要记下来，
+    // 下次 persistSession 时合并进去，避免用户丢掉之前的标签
+    if (!skipRestore) state.deferredSessionFiles = loadSession()?.files ?? []
+    await openRequestedFile(fileArg)
+    if (!state.tabs.length) createTab({ content: '' })
   } else if (skipRestore) {
     if (!state.tabs.length) createTab({ content: '' })
   } else {
@@ -203,41 +228,35 @@ onMounted(async () => {
   }
 
   if (!skipRestore) {
-    let recovered = 0
-    for (const draft of loadRecovery()) {
-      let tab = state.tabs.find((tab) => tab.filePath && tab.filePath === draft.filePath)
-      if (!tab && draft.filePath) {
-        try { await openPath(draft.filePath); tab = getActiveTab() } catch { /* Recover missing files as untitled. */ }
-      }
-      if (tab?.content === draft.content) continue
-      if (tab && tab.content.replace(/\r\n/g, '\n') === draft.savedContent.replace(/\r\n/g, '\n')) {
-        tab.content = draft.content
-        state.activeId = tab.id
-        editorRef.value?.reloadFromTab()
-      } else {
-        // Never overwrite a file changed on disk since the crash.
-        createTab({ title: t('recovery.title', { name: draft.title }), content: draft.content })
-      }
-      recovered++
-    }
+    // 草稿恢复交给 recovery 模块：它负责读记录、与新会话去重，
+    // 并且不会覆盖「崩溃后磁盘上已被改过」的文件
+    const recovered = await restoreRecovery(
+      openPath,
+      pathKey,
+      (name) => t('recovery.title', { name }),
+      () => editorRef.value?.reloadFromTab()
+    )
     if (recovered) state.notice = { text: t('notice.recoveredDrafts', { count: recovered }) }
   }
   if (!window.inkdown.skipSessionPersist) {
-    watch(() => state.tabs.flatMap((tab) => [tab.filePath, tab.content, tab.savedContent]), () => {
-      if (recoveryTimer) window.clearTimeout(recoveryTimer)
-      recoveryTimer = window.setTimeout(persistRecovery, 750)
-    }, { immediate: true })
+    // 任一标签的路径/标题/内容变化都要落一次恢复记录（750ms 合并）
+    watch(
+      () => state.tabs.flatMap((tab) => [tab.id, tab.filePath, tab.title, tab.content, tab.savedContent]),
+      () => {
+        if (recoveryTimer !== undefined) return
+        recoveryTimer = window.setTimeout(() => {
+          recoveryTimer = undefined
+          void persistRecovery()
+        }, 750)
+      },
+      { immediate: true }
+    )
   }
-
-  // 应用已在运行时用户又双击了文件：主进程转发过来，直接打开
-  const offOpenFile = window.inkdown.onOpenFile((filePath) => {
-    void openPath(filePath)
-  })
 
   // 会话内容变化时记录，供下次启动恢复（测试可选择不记录，避免污染）
   if (!window.inkdown.skipSessionPersist) {
     watch(
-      () => state.tabs.map((t) => t.filePath).join('|') + '#' + state.activeId,
+      () => [state.activeId, ...state.tabs.map((t) => t.filePath), ...state.deferredSessionFiles],
       () => persistSession(),
       { immediate: true }
     )

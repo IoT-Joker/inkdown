@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { state } from '../store'
 import { executeCommand } from '../composables/useCommands'
 import { useI18n } from '../composables/useI18n'
@@ -7,6 +7,10 @@ import FileTreeNode from './FileTreeNode.vue'
 
 const { t } = useI18n()
 const filter = ref('')
+const headingQuery = ref('')
+const candidate = ref(0)
+const headingsTree = ref<HTMLElement | null>(null)
+const searching = computed(() => Boolean(headingQuery.value.trim()))
 
 const filteredChildren = computed(() => {
   const children = state.workspace?.children ?? []
@@ -26,11 +30,16 @@ const filteredChildren = computed(() => {
 /** 点击大纲跳转到对应标题。muya 的标题块没有 slug 属性，
  *  因此按标题块在文档中的出现顺序定位，再交给编辑器滚动显示。 */
 function onOutlineClick(index: number): void {
-  if (state.viewMode === 'wysiwyg') {
+  if (state.readingMode) {
     window.dispatchEvent(new CustomEvent('inkdown:reading-heading', { detail: { id: state.activeId, index } }))
     return
   }
-  const headings = document.querySelectorAll('.muya-container .mu-atx-heading, .muya-container .mu-setext-heading')
+  if (state.viewMode !== 'wysiwyg') {
+    const line = state.outline[index]?.line
+    if (line != null) window.dispatchEvent(new CustomEvent('inkdown:goto-line', { detail: { line: line + 1 } }))
+    return
+  }
+  const headings = document.querySelectorAll('.mu-container > .mu-atx-heading, .mu-container > .mu-setext-heading')
   const el = headings[index] as HTMLElement | undefined
   if (!el) return
   const muya = (window as unknown as { __inkdownMuya?: { revealElement(e: Element): void } }).__inkdownMuya
@@ -73,7 +82,10 @@ function outlineKey(item: { slug: string; level: number }, index: number): strin
 /** 换文档时清空折叠，避免串到别的文档。 */
 watch(
   () => state.activeId,
-  () => collapsed.value.clear()
+  () => {
+    collapsed.value.clear()
+    headingQuery.value = ''
+  }
 )
 
 /**
@@ -84,15 +96,7 @@ watch(
  */
 const outlineHasChildren = computed<boolean[]>(() => {
   const list = state.outline
-  const result: boolean[] = new Array(list.length).fill(false)
-  for (let i = 0; i < list.length; i++) {
-    for (let j = i + 1; j < list.length; j++) {
-      if (list[j].level <= list[i].level) break
-      result[i] = true
-      break
-    }
-  }
-  return result
+  return list.map((item, i) => i + 1 < list.length && list[i + 1].level > item.level)
 })
 
 /**
@@ -117,6 +121,53 @@ const visibleOutline = computed<number[]>(() => {
   }
   return visible
 })
+
+const normalizeHeading = (text: string): string => text.normalize('NFKC').toLowerCase()
+const headingIndex = computed(() => {
+  const trail: { level: number; text: string }[] = []
+  return state.outline.map((heading, index) => {
+    while (trail.length && trail[trail.length - 1].level >= heading.level) trail.pop()
+    const context = trail.map(parent => parent.text).join(' › ')
+    trail.push(heading)
+    return { index, context, title: normalizeHeading(heading.text), path: normalizeHeading(context) }
+  })
+})
+const outlineRows = computed(() => {
+  if (!searching.value) return visibleOutline.value
+  const terms = normalizeHeading(headingQuery.value.trim()).split(/\s+/)
+  return headingIndex.value.filter(item =>
+    terms.some(term => item.title.includes(term)) &&
+    terms.every(term => item.title.includes(term) || item.path.includes(term))
+  ).map(item => item.index)
+})
+watch(headingQuery, () => { candidate.value = 0 })
+
+function onSearchKey(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === 'ArrowLeft' && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && state.readingMode && state.readingCanGoBack) {
+    event.preventDefault()
+    event.stopPropagation()
+    void executeCommand('reading:back')
+    return
+  }
+  if (!searching.value) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    headingQuery.value = ''
+    return
+  }
+  const count = outlineRows.value.length
+  if (!count) return
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    onOutlineClick(outlineRows.value[Math.min(candidate.value, count - 1)])
+    return
+  }
+  if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+  event.preventDefault()
+  candidate.value = Math.max(0, Math.min(count - 1, candidate.value + (event.key === 'ArrowDown' ? 1 : -1)))
+  nextTick(() => headingsTree.value?.querySelector('.search-candidate')?.scrollIntoView({ block: 'nearest' }))
+}
 
 /** 切换某个标题的折叠状态。 */
 function toggleOutline(index: number): void {
@@ -199,7 +250,13 @@ function expandAll(): void {
 
     <div v-show="state.sidebarTab === 'outline'" class="sidebar-body">
       <!-- 大纲工具条：一键折叠/展开，长文档时按层级收起更易浏览 -->
-      <div v-if="state.outline.length" class="outline-tools">
+      <input v-if="state.outline.length || searching" v-model="headingQuery"
+        class="sidebar-filter heading-filter" type="search" role="combobox" autocomplete="off"
+        :aria-label="t('sidebar.searchHeadings')" :placeholder="t('sidebar.searchHeadings')"
+        :aria-expanded="searching" aria-controls="outline-results"
+        :aria-activedescendant="searching && outlineRows[candidate] != null ? 'outline-heading-' + outlineRows[candidate] : undefined"
+        @keydown="onSearchKey" />
+      <div v-if="state.outline.length && !searching" class="outline-tools">
         <button class="mini-btn" :title="t('sidebar.collapseAll')" @click="collapseAll">
           {{ t('sidebar.collapseAllShort') }}
         </button>
@@ -207,32 +264,40 @@ function expandAll(): void {
           {{ t('sidebar.expandAllShort') }}
         </button>
       </div>
-      <div class="tree">
-        <p v-if="!state.outline.length" class="sidebar-empty">{{ t('sidebar.noHeadings') }}</p>
+      <div id="outline-results" ref="headingsTree" class="tree" :role="searching ? 'listbox' : undefined" :aria-label="t('sidebar.outline')">
+        <p v-if="searching && !outlineRows.length" class="sidebar-empty" role="status">{{ t('sidebar.noMatchingHeadings') }}</p>
+        <p v-else-if="!state.outline.length" class="sidebar-empty">{{ t('sidebar.noHeadings') }}</p>
         <div
-          v-for="index in visibleOutline"
+          v-for="(index, row) in outlineRows"
+          :id="'outline-heading-' + index"
+          :role="searching ? 'option' : undefined"
+          :aria-selected="searching ? row === candidate : undefined"
           :key="state.outline[index].slug + index"
           class="outline-row"
           :class="[
             `lvl-${state.outline[index].level}`,
-            { active: isOutlineActive(index) }
+            { active: isOutlineActive(index), 'search-hit': searching, 'search-candidate': searching && row === candidate }
           ]"
           :aria-current="isOutlineActive(index) ? 'location' : undefined"
-          :style="{ paddingLeft: outlineIndent(state.outline[index].level) }"
+          :style="{ paddingLeft: searching ? '10px' : outlineIndent(state.outline[index].level) }"
           :title="state.outline[index].text"
           @click="onOutlineClick(index)"
         >
           <!-- 有子标题才画折叠箭头；叶子节点留出等宽占位以保持对齐 -->
           <button
-            v-if="outlineHasChildren[index]"
+            v-if="!searching && outlineHasChildren[index]"
             class="outline-toggle"
             :title="collapsed.has(outlineKey(state.outline[index], index)) ? t('sidebar.expand') : t('sidebar.collapse')"
             @click.stop="toggleOutline(index)"
           >
             <span :class="{ collapsed: collapsed.has(outlineKey(state.outline[index], index)) }">▾</span>
           </button>
-          <span v-else class="outline-toggle placeholder" />
-          <span class="outline-text">{{ state.outline[index].text }}</span>
+          <span v-else-if="!searching" class="outline-toggle placeholder" />
+          <span v-if="searching" class="outline-hit-text">
+            <span class="outline-text">{{ state.outline[index].text }}</span>
+            <small v-if="headingIndex[index].context">{{ headingIndex[index].context }}</small>
+          </span>
+          <button v-else class="outline-heading-button outline-text" @click.stop="onOutlineClick(index)">{{ state.outline[index].text }}</button>
         </div>
       </div>
     </div>
@@ -390,6 +455,13 @@ function expandAll(): void {
   padding: 4px 8px;
   border-bottom: 1px solid var(--ty-border);
 }
+.heading-filter { margin: 8px 8px 4px; min-height: 28px; }
+.sidebar-filter:focus-visible, .outline-heading-button:focus-visible { outline: 2px solid var(--ty-accent); outline-offset: -2px; }
+.outline-heading-button { flex: 1; padding: 0 2px; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.outline-row.search-hit { height: auto; min-height: 32px; padding-block: 4px; }
+.outline-hit-text { display: grid; min-width: 0; line-height: 1.45; }
+.outline-hit-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ty-muted); font-size: 11px; font-weight: 400; }
+.sidebar-body:focus-within .search-candidate { outline: 1px solid var(--ty-accent); outline-offset: -2px; }
 .outline-row.active { background: var(--ty-active); color: var(--ty-accent); font-weight: 600; }
 .outline-row:hover {
   background: var(--ty-hover);

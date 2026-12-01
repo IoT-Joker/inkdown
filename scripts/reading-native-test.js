@@ -7,7 +7,9 @@ if(!process.versions.electron){
   for(const key of Object.keys(env))if(/^INKDOWN_.*(?:CHECK|TEST|PROBE|SCREENSHOT|SHOT_)/.test(key))delete env[key]
   delete env.ELECTRON_RUN_AS_NODE
   const runner=path.join(output,'reading-runner.cjs');fs.copyFileSync(__filename,runner)
-  const child=spawn(path.join(root,'node_modules/electron/dist/electron.exe'),[runner,'--user-data-dir='+path.join(output,'profile')],{cwd:root,env,stdio:'inherit'})
+  const initial=path.join(output,'startup-reading.md')
+  fs.writeFileSync(initial,'# Startup fixture\n\nRead only on first paint.\n')
+  const child=spawn(path.join(root,'node_modules/electron/dist/electron.exe'),[runner,initial,'--user-data-dir='+path.join(output,'profile')],{cwd:root,env,stdio:'inherit'})
   const timer=setTimeout(()=>{child.kill();process.exitCode=1},90000)
   child.on('error',e=>{clearTimeout(timer);console.error(e);process.exitCode=1})
   child.on('exit',code=>{clearTimeout(timer);let passed=false;try{const r=JSON.parse(fs.readFileSync(path.join(output,'results.json'),'utf8'));passed=r.completed&&r.checks.length>=20&&r.checks.every(c=>c.pass)}catch{}console.log('Reading evidence: '+output);process.exitCode=code===0&&passed?0:1})
@@ -23,6 +25,29 @@ if(!process.versions.electron){
     win.webContents.on('console-message',(_event,level,message)=>{if(level>=2)console.log('[reading renderer]',message)})
     const run=fn=>win.webContents.executeJavaScript('(async()=>{try{return await ('+fn.toString()+')()}catch(e){console.error(e.stack);throw e}})()')
     const typed=(key,modifiers=[])=>{win.webContents.sendInputEvent({type:'keyDown',keyCode:key,modifiers});win.webContents.sendInputEvent({type:'keyUp',keyCode:key,modifiers})}
+    const initialAccess=await run(()=>({reading:window.__inkdownApp.readingMode(),path:window.__inkdownApp.activeTab()?.filePath,editable:window.__inkdownMuya.domNode.contentEditable}))
+    check('cold launch opens file association directly in a locked reading tree',initialAccess.reading && /startup-reading\.md$/.test(initialAccess.path) && initialAccess.editable==='false',initialAccess)
+    await run(()=>window.__inkdownMuya.domNode.focus())
+    await win.webContents.insertText('UNWANTED COLD INPUT')
+    check('cold-start typing does not enter the DOM or document',await run(()=>!window.__inkdownMuya.domNode.textContent.includes('UNWANTED')&&!window.__inkdownApp.activeTab().content.includes('UNWANTED')))
+    await run(()=>window.__inkdownCommands.execute('file:new'))
+    await run(()=>{window.__inkdownMuya.focus();window.__inkdownMuya.setCursorByOffset({anchor:{line:0,ch:0},focus:{line:0,ch:0}})})
+    await win.webContents.insertText('Writable draft')
+    await wait(200)
+    check('new tab after reading accepts real text and records the edit',await run(()=>!window.__inkdownApp.readingMode()&&window.__inkdownApp.activeTab().content.includes('Writable draft')))
+    const dialog=require('electron').dialog,oldOpen=dialog.showOpenDialog,oldAsk=dialog.showMessageBox
+    const large=path.join(process.env.INKDOWN_READING_OUTPUT,'cancel-large.md')
+    const chosen=path.join(process.env.INKDOWN_READING_OUTPUT,'dialog-reading.md')
+    fs.writeFileSync(large,'');fs.truncateSync(large,20*1024*1024+1)
+    fs.writeFileSync(chosen,'# Dialog document\n\nRead from Ctrl+O.\n')
+    let confirmations=0
+    try {
+      dialog.showOpenDialog=async()=>({canceled:false,filePaths:[large,chosen]})
+      dialog.showMessageBox=async()=>{confirmations++;return {response:1}}
+      await run(()=>window.__inkdownCommands.execute('file:open'))
+      const opened=await run(()=>({path:window.__inkdownApp.activeTab().filePath,reading:window.__inkdownApp.readingMode(),locked:!window.__inkdownMuya.domNode.isContentEditable,large:window.__inkdownApp.tabs().some(t=>t.filePath?.endsWith('cancel-large.md'))}))
+      check('Open dialog skips the canceled large file and opens the next file in Reading',confirmations===1&&opened.path===chosen&&opened.reading&&opened.locked&&!opened.large,opened)
+    } finally {dialog.showOpenDialog=oldOpen;dialog.showMessageBox=oldAsk}
     await run(()=>{window.__inkdownApp.settings().autoSave=false;window.__inkdownLoad('# Intro\r\n\r\nPlain **bold** text. [Second duplicate](#repeat-1). Note[^n].\r\n\r\n- [ ] Protected task\r\n\r\n'+Array.from({length:55},(_,i)=>'Paragraph '+i+' with enough reading text to occupy pages.').join('\r\n\r\n')+'\r\n\r\n## Repeat\r\n\r\n'+Array.from({length:35},(_,i)=>'Middle '+i+' reading text.').join('\r\n\r\n')+'\r\n\r\n## Repeat\r\n\r\nEnd.\r\n\r\n[^n]: Footnote text.\r\n');window.__readingOriginal=window.__inkdownApp.activeTab().content})
     await wait(300)
     // 阅读态现在是独立开关（默认关闭 = 可编辑），本测试全部假定只读，
@@ -56,7 +81,32 @@ if(!process.versions.electron){
     check('replace event cannot bypass reading protection',await run(()=>window.__inkdownApp.activeTab().content===window.__readingOriginal))
     await run(async()=>{await window.__inkdownCommands.execute('view:toggleOutline');getSelection().removeAllRanges();document.querySelector('.editor-scroll').scrollTop=0})
     await wait(100)
+    await run(()=>{document.querySelector('.heading-filter').focus();return window.__inkdownCommands.execute('app:commandPalette')});await wait(60)
+    check('command palette focuses the search input on open',await run(()=>document.activeElement===document.querySelector('.palette-input')))
+    typed('Escape');await wait(50)
+    check('dismissing the palette restores keyboard focus',await run(()=>!document.querySelector('.palette')&&document.activeElement===document.querySelector('.heading-filter')))
     const first=await run(()=>document.querySelector('.editor-scroll').scrollTop)
+
+    await run(()=>document.querySelector('.outline-toggle:not(.placeholder)').click())
+    const fillHeadingSearch = async (value) => {
+      await win.webContents.executeJavaScript('(' + ((text) => {
+        const input = document.querySelector('.heading-filter')
+        input.focus()
+        input.value = text
+        input.dispatchEvent(new Event('input', {bubbles:true}))
+      }).toString() + ')(' + JSON.stringify(value) + ')')
+      await wait(40)
+    }
+    await fillHeadingSearch('Missing')
+    check('outline search reports no matches', await run(()=>!!document.querySelector('#outline-results [role="status"]') && !document.querySelector('.search-hit')))
+    await fillHeadingSearch('Intro rEpEaT')
+    check('outline search finds both folded headings under their parent', await run(()=>document.querySelectorAll('.search-hit').length===2 && document.querySelector('.search-hit small').textContent==='Intro'))
+    typed('Down');typed('Return');await wait(120)
+    check('keyboard jumps to the chosen duplicate in filtered results', await run(()=>document.querySelectorAll('.search-hit')[1].classList.contains('active') && !document.querySelector('.reading-back').disabled))
+    typed('Escape');await wait(80)
+    check('clearing outline search preserves the original fold state', await run(()=>document.querySelector('.heading-filter').value==='' && document.querySelectorAll('.outline-row').length===1))
+    await run(()=>{document.querySelector('.reading-back').click();document.querySelector('.outline-toggle:not(.placeholder)').click()});await wait(100)
+    check('returning from a filtered jump restores the same reading position', await run(()=>document.querySelector('.editor-scroll').scrollTop)===first)
     await run(()=>document.querySelectorAll('.outline-row')[2].click());await wait(120)
     check('outline jump highlights the second duplicate and enables Back',await run(()=>document.querySelectorAll('.outline-row')[2].classList.contains('active')&&!document.querySelector('.reading-back').disabled))
     typed('Left',['alt']);await wait(100)
@@ -114,6 +164,10 @@ if(!process.versions.electron){
     for(let i=0;i<40;i++){const n=await run(()=>window.__inkdownMuya.domNode.querySelectorAll('.mu-diagram-preview svg').length);if(n>=3)break;await wait(150)}
     check('reading keeps full local charts and the rich document unchanged',(await run(()=>window.__inkdownMuya.domNode.querySelectorAll('.mu-diagram-preview svg').length>=3&&window.__inkdownMuya.domNode.contentEditable==='false'))&&await run(()=>window.__inkdownApp.activeTab().content)===rich)
     fs.writeFileSync(path.join(process.env.INKDOWN_READING_OUTPUT,'reading.png'),(await win.webContents.capturePage()).toPNG())
+    const priorCopyText = clipboard.readText()
+    try {
+      await require(path.join(root, 'scripts/reading-code-copy-check.js'))({ win, run, check, readClipboard: () => clipboard.readText() })
+    } finally { clipboard.writeText(priorCopyText) }
     fs.writeFileSync(path.join(process.env.INKDOWN_READING_OUTPUT,'results.json'),JSON.stringify({completed:true,checks},null,2))
     app.exit(checks.every(c=>c.pass)?0:1)
   }).catch(e=>{check('runtime exception',false,String(e.stack));fs.writeFileSync(path.join(process.env.INKDOWN_READING_OUTPUT,'results.json'),JSON.stringify({completed:false,checks},null,2));app.exit(1)})

@@ -1564,6 +1564,11 @@ export async function runSelfCheck(win: BrowserWindow): Promise<boolean> {
       window.__inkdownLoad(parts.join(''))
       await wait(1200)
 
+      // 当前实现只在「侧栏可见 + 大纲页签」时才计算高亮（避免无谓开销），
+      // 测试必须真的站在大纲页，否则滚动不会更新索引
+      app.setSidebarTab('outline')
+      await wait(500)
+
       const scroller = document.querySelector('.editor-scroll')
       if (!scroller) return { error: '未找到滚动容器' }
       const read = () => app.outlineActiveIndex()

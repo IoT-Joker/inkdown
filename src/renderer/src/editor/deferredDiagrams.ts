@@ -24,7 +24,7 @@ export class DeferredDiagrams {
    * 表现为「滚轮转了一圈，页面过一会儿才动」。
    * 因此记录滚动时间，滚动静止后才允许渲染。
    */
-  private lastScrollAt = 0
+  private lastScrollAt = Number.NEGATIVE_INFINITY
   private scrollQuietTimer: number | null = null
   private scrollListening = false
   private onScroll = (): void => {
@@ -109,6 +109,11 @@ export class DeferredDiagrams {
         this.idleFallbackTimer = null
       }
       if (this.disposed || !this.root.isConnected) return
+      // A wheel event can arrive after the idle callback was scheduled.
+      if (DeferredDiagrams.now() - this.lastScrollAt < DeferredDiagrams.SCROLL_QUIET_MS) {
+        this.arm()
+        return
+      }
       const job = [...this.jobs.values()].find(job => job.visible && this.root.contains(job.target))
       if (!job) return
       this.jobs.delete(job.target)

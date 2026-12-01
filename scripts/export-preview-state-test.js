@@ -1,41 +1,319 @@
-const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm')
-const root=path.resolve(__dirname,'..'),ts=require(path.join(root,'node_modules/typescript'))
-const source=ts.transpileModule(fs.readFileSync(path.join(root,'src/renderer/src/composables/useExport.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText
-const tick=()=>new Promise(r=>setImmediate(r)),defer=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return{promise,resolve,reject}}
-function setup(){
- let tab={id:'a',title:'A',filePath:'A.md',content:'# A'},failRender=false,failSave=false,pageFailures=0,pageCalls=0,saves=0,serial=0,lastSavedOptions
- const pending=[],revoked=[],stored={},timers=new Map(),defaults={pageSize:'A4',orientation:'portrait',fontSize:12,pageNumbers:true,marginMm:{top:15,right:15,bottom:15,left:15}},exports={}
- const normalize=o=>({...defaults,...o,marginMm:{...defaults.marginMm,...o?.marginMm}})
- const context={exports,console,Uint8Array,Blob,URL:{createObjectURL:()=>`blob:${++serial}`,revokeObjectURL:u=>revoked.push(u)},DOMParser:class{parseFromString(){return{querySelectorAll:()=>[]}}},localStorage:{getItem:k=>stored[k]||null,setItem:(k,v)=>stored[k]=v},setTimeout:(f,_ms)=>{timers.set(++serial,f);return serial},clearTimeout:i=>timers.delete(i),window:{__inkdownMuya:{},inkdown:{previewExportPage:async(_pdf,page)=>{pageCalls++;if(pageFailures>0){pageFailures--;throw Error('temporary page failure')}return{image:'data:image/png;base64,test',pageCount:3,page}},previewExport:(html,options)=>{const d=defer();pending.push({html,options,...d});return d.promise},saveAsDialog:async()=>'/tmp/export.pdf',exportPdf:async(_path,_html,options)=>{lastSavedOptions=options;saves++;return !failSave},saveFileDialog:async()=>'/tmp/export.html',exportDocx:async()=>'/tmp/export.docx'}},require:id=>{
-  if(id==='vue')return{reactive:x=>x}
-  if(id.includes('exportOptions'))return{DEFAULT_EXPORT_OPTIONS:defaults,normalizeExportOptions:normalize,applyExportOptionsToHtml:x=>x}
-  if(id.endsWith('/i18n'))return{translate:(_l,k)=>k}
-  if(id.includes('i18nExport'))return{}
-  if(id==='./useI18n')return{currentLocale:{value:'en'}}
-  if(id==='./useFile')return{baseName:x=>x.split(/[\\/]/).at(-1)}
-  if(id==='../store')return{getActiveTab:()=>tab,settings:{},state:{}}
-  if(id==='@muyajs/core')return{MarkdownToHtml:class{constructor(md){this.md=md}async generate(){if(failRender)throw Error('renderer offline');return '<article>'+this.md+'</article>'}},renderToStaticHTML:md=>md}
-  throw Error(id)
- }}
- vm.runInNewContext(source,context)
- return{api:exports,pending,revoked,stored,defaults,setTab:v=>tab=v,setFail:()=>failRender=true,setSaveFail:()=>failSave=true,failPage:()=>pageFailures++,saves:()=>saves,savedOptions:()=>lastSavedOptions,pageCalls:()=>pageCalls,flush:()=>{for(const [id,f]of timers){timers.delete(id);f()}},finish:async(index=0,issues=[])=>{pending[index].resolve({pdf:new Uint8Array([37,80,68,70]),issues});await tick()}}
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const vm = require('node:vm')
+const { EventEmitter } = require('node:events')
+const ts = require('typescript')
+const root = path.resolve(__dirname, '..')
+const testDir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'inkdown-preview-state-'))
+require('node:test').after(() => fs.rmSync(testDir, { recursive: true, force: true }))
+const compiled = new Map()
+
+function load(file, requireModule, globals = {}) {
+  if (!compiled.has(file)) {
+    compiled.set(file, ts.transpileModule(fs.readFileSync(path.join(root, file), 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+    }).outputText)
+  }
+  const exports = {}
+  vm.runInNewContext(compiled.get(file), { exports, require: requireModule, console, ...globals })
+  return exports
 }
-test('export freezes document at opening and cancels without writing',async()=>{const s=setup(),done=s.api.exportPdf();s.setTab({id:'b',title:'B',content:'# B'});await tick();assert.match(s.pending[0].html,/# A/);assert.equal(s.api.exportPreview.title,'A');await s.finish();s.api.closeExportPreview();assert.equal(await done,false);assert.equal(s.saves(),0);assert.equal(s.revoked.length,1)})
-test('settings changes coalesce behind an active preview and only latest becomes visible',async()=>{const s=setup();void s.api.exportPdf();await tick();s.api.updateExportOptions({...s.defaults,pageSize:'A5'});s.flush();s.api.updateExportOptions({...s.defaults,pageSize:'Letter'});s.flush();assert.equal(s.pending.length,1,'do not run multiple PDF printers concurrently');await s.finish(0);assert.equal(s.pending.length,2);assert.equal(s.pending[1].options.pageSize,'Letter');await s.finish(1);assert.equal(s.api.exportPreview.options.pageSize,'Letter');assert(s.api.exportPreview.pdfUrl);s.api.closeExportPreview()})
+const tick = () => new Promise(resolve => setImmediate(resolve))
+function deferred() {
+  let resolve, reject
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no })
+  return { promise, resolve, reject }
+}
 
-test('closing and reopening discards old document preview',async()=>{const s=setup(),old=s.api.exportPdf();await tick();s.api.closeExportPreview();assert.equal(await old,false);s.setTab({id:'b',title:'B',filePath:'B.md',content:'# B'});void s.api.exportPdf();await tick();await s.finish(0);assert.equal(s.api.exportPreview.pdfUrl,'');await s.finish(1);const url=s.api.exportPreview.pdfUrl;assert.equal(s.api.exportPreview.title,'B');assert.equal(s.api.exportPreview.pdfUrl,url);s.api.closeExportPreview()})
-test('ready preview exports directly without resource confirmation',async()=>{const s=setup(),done=s.api.exportPdf();await tick();await s.finish(0,[{kind:'image',message:'Missing',source:'absent.png'}]);await s.api.saveExportPreview();assert.equal(s.saves(),1);assert.equal(s.savedOptions().allowResourceFailures,true);assert.equal(await done,true)})
+function setup() {
+  const options = load('src/shared/exportOptions.ts', require)
+  const handlers = new Map(), timers = new Map(), stored = {}
+  const pending = [], paints = [], writes = [], dialogs = [], pageRequests = []
+  const sender = Object.assign(new EventEmitter(), { isDestroyed: () => false, mainFrame: {} })
+  const event = { sender, senderFrame: sender.mainFrame }
+  let tab = { id: 'a', title: 'A', filePath: 'A.md', content: '# A' }
+  let failRender = false, failSave = false, failPage = false, dialogGate, paintGate, serial = 0
+  const target = path.join(testDir, require('node:crypto').randomUUID() + '.pdf')
+  let bridge
+  const electron = {
+    ipcMain: { handle: (name, fn) => handlers.set(name, fn) },
+    ipcRenderer: { invoke: async (name, ...args) => {
+      if (name === 'app:previewExportPage') pageRequests.push(args)
+      return handlers.get(name)(event, ...args)
+    } },
+    contextBridge: { exposeInMainWorld: (_name, api) => { bridge = api } },
+    dialog: { showSaveDialog: async (_win, input) => {
+      dialogs.push(input)
+      return dialogGate ? dialogGate.promise : { filePath: target }
+    } }
+  }
+  const printer = {
+    previewHtmlPdf(html, options) {
+      const job = deferred()
+      pending.push({ html, options, ...job })
+      return job.promise
+    },
+    async previewPdfPage(pdf, page) {
+      paints.push({ pdf, page })
+      if (failPage) { failPage = false; throw Error('temporary page failure') }
+      if (paintGate) await paintGate.promise
+      return { image: 'data:image/png;base64,' + pdf.at(-1) + '-' + page, pageCount: 3, page }
+    },
+    async releasePdfPreview() {}
+  }
+  const mainRequire = name => {
+    if (name === 'electron') return electron
+    if (name === './exportWindow') return printer
+    if (name.endsWith('/exportOptions')) return options
+    if (name === 'node:fs/promises') return {
+      ...fs.promises,
+      async open(file, flags) {
+        const handle = await fs.promises.open(file, flags)
+        return {
+          async writeFile(bytes) {
+            if (failSave) { failSave = false; await handle.writeFile('partial'); throw Error('write failed') }
+            await handle.writeFile(bytes)
+            writes.push({ file, bytes })
+          },
+          close: () => handle.close()
+        }
+      }
+    }
+    return require(name)
+  }
+  load('src/main/exportPreviewIpc.ts', mainRequire).registerExportPreviewIpc(() => ({ webContents: sender }))
+  load('src/preload/index.ts', mainRequire, { process })
+  const rendererRequire = name => {
+    if (name === 'vue') return { reactive: x => x }
+    if (name.endsWith('/exportOptions')) return options
+    if (name.endsWith('/i18n')) return { translate: (_lang, key) => key }
+    if (name.endsWith('/i18nExport')) return {}
+    if (name === './useI18n') return { currentLocale: { value: 'en' } }
+    if (name === './useFile') return { baseName: path.basename }
+    if (name === '../store') return { getActiveTab: () => tab, settings: {} }
+    if (name === '@muyajs/core') return {
+      MarkdownToHtml: class {
+        constructor(md) { this.md = md }
+        async generate() { if (failRender) throw Error('renderer offline'); return '<article>' + this.md + '</article>' }
+      },
+      renderToStaticHTML: md => md
+    }
+    throw Error(name)
+  }
+  const api = load('src/renderer/src/composables/useExport.ts', rendererRequire, {
+    window: { __inkdownMuya: {}, inkdown: bridge },
+    localStorage: { getItem: key => stored[key], setItem: (key, value) => { stored[key] = value } },
+    setTimeout(fn) { timers.set(++serial, fn); return serial }, clearTimeout: id => timers.delete(id)
+  })
+  return {
+    api, bridge, sender, handlers, event, target, pending, paints, writes, dialogs, pageRequests,
+    defaults: options.DEFAULT_EXPORT_OPTIONS, setTab: value => { tab = value },
+    setFail: () => { failRender = true }, setSaveFail: () => { failSave = true },
+    failPage: () => { failPage = true }, saves: () => writes.length, pageCalls: () => paints.length,
+    holdDialog: () => (dialogGate = deferred()), holdPage: () => (paintGate = deferred()),
+    async flush() { for (const [id, fn] of timers) { timers.delete(id); fn() } await tick() },
+    async finish(index = 0, issues = []) {
+      const pdf = Buffer.from('%PDF-1.7\nlayout-' + index)
+      pending[index].resolve({ pdf, issues })
+      await tick()
+      return pdf
+    }
+  }
+}
 
-test('failed renderer fallback is explicitly retained in preflight issues',async()=>{const s=setup();s.setFail();void s.api.exportPdf();await tick();await s.finish();assert(s.api.exportPreview.issues.some(x=>x.kind==='fallback'));s.api.closeExportPreview()})
-test('failed save retains preview and allows retry',async()=>{const s=setup();s.setSaveFail();void s.api.exportPdf();await tick();await s.finish();await s.api.saveExportPreview();assert(s.api.exportPreview.visible);assert(s.api.exportPreview.error);assert.equal(s.api.exportPreview.phase,'ready');s.api.closeExportPreview()})
+async function opened() {
+  const h = setup()
+  const done = h.api.exportPdf()
+  await tick()
+  const pdf = await h.finish()
+  return { h, done, pdf, state: h.api.exportPreview }
+}
 
-test('a successful PDF page retry clears the previous page error',async()=>{const s=setup();void s.api.exportPdf();await tick();await s.finish();s.failPage();await s.api.showExportPage(2);assert(s.api.exportPreview.error);await s.api.showExportPage(2);assert.equal(s.api.exportPreview.error,'');assert.equal(s.api.exportPreview.page,2);s.api.closeExportPreview()})
+test('opening freezes the Markdown and cancelling writes nothing', async () => {
+  const h = setup(), done = h.api.exportPdf()
+  h.setTab({ id: 'b', title: 'B', content: '# B' })
+  await tick()
+  assert.match(h.pending[0].html, /# A/)
+  assert.equal(h.api.exportPreview.title, 'A')
+  await h.finish()
+  h.api.closeExportPreview()
+  assert.equal(await done, false)
+  assert.equal(h.saves(), 0)
+})
 
-test('unchanged export settings do not invalidate preview or print again',async()=>{const s=setup();void s.api.exportPdf();await tick();await s.finish();const image=s.api.exportPreview.pageImage;s.api.updateExportOptions({...s.defaults});s.flush();await tick();assert.equal(s.pending.length,1);assert.equal(s.api.exportPreview.phase,'ready');assert.equal(s.api.exportPreview.pageImage,image);s.api.closeExportPreview()})
-test('revisiting a preview page uses its image without another IPC request',async()=>{const s=setup();void s.api.exportPdf();await tick();await s.finish();await s.api.showExportPage(2);await s.api.showExportPage(1);await s.api.showExportPage(2);assert.equal(s.pageCalls(),2);assert.equal(s.api.exportPreview.pageBusy,false);s.api.closeExportPreview()})
-test('returning to a recent layout reuses PDF and page images',async()=>{const s=setup();void s.api.exportPdf();await tick();await s.finish();s.api.updateExportOptions({...s.defaults,pageSize:'A5'});s.flush();await s.finish(1);const calls=s.pageCalls();s.api.updateExportOptions({...s.defaults});s.flush();await tick();assert.equal(s.pending.length,2);assert.equal(s.pageCalls(),calls);assert.equal(s.api.exportPreview.phase,'ready');s.api.closeExportPreview()})
-test('changing layout keeps the previous page visible while updated preview is pending',async()=>{const s=setup();void s.api.exportPdf();await tick();await s.finish();const image=s.api.exportPreview.pageImage;s.api.updateExportOptions({...s.defaults,fontSize:14});assert.equal(s.api.exportPreview.pageImage,image);assert.equal(s.api.exportPreview.phase,'previewing');s.api.closeExportPreview()})
+test('only the latest pending layout prints and becomes visible', async () => {
+  const h = setup()
+  void h.api.exportPdf()
+  await tick()
+  for (const pageSize of ['A5', 'Letter']) {
+    h.api.updateExportOptions({ ...h.defaults, pageSize })
+    await h.flush()
+  }
+  assert.equal(h.pending.length, 1)
+  await h.finish(0)
+  assert.equal(h.pending.length, 2)
+  assert.equal(h.pending[1].options.pageSize, 'Letter')
+  await h.finish(1)
+  assert.equal(h.api.exportPreview.imageReady, true)
+  assert.equal(h.pageCalls(), 1)
+})
 
-test('switching back to cached layout does not wait for an obsolete print job',async()=>{const s=setup();void s.api.exportPdf();await tick();await s.finish();s.api.updateExportOptions({...s.defaults,fontSize:14});s.flush();assert.equal(s.pending.length,2);s.api.updateExportOptions({...s.defaults});s.flush();await tick();assert.equal(s.api.exportPreview.phase,'ready');assert.equal(s.api.exportPreview.options.fontSize,12);await s.finish(1);assert.equal(s.api.exportPreview.options.fontSize,12);assert.equal(s.pending.length,2);s.api.closeExportPreview()})
+test('an old print cannot repaint a reopened dialog', async () => {
+  const h = setup(), old = h.api.exportPdf()
+  await tick()
+  h.api.closeExportPreview()
+  assert.equal(await old, false)
+  h.setTab({ id: 'b', title: 'B', filePath: 'B.md', content: '# B' })
+  void h.api.exportPdf()
+  await tick()
+  await h.finish(0)
+  assert.equal(h.api.exportPreview.pageImage, '')
+  await h.finish(1)
+  assert.equal(h.api.exportPreview.title, 'B')
+  assert.equal(h.api.exportPreview.imageReady, true)
+})
 
-test('failed layout rasterization cannot export new settings beneath an old page image',async()=>{const s=setup();void s.api.exportPdf();await tick();await s.finish();const oldImage=s.api.exportPreview.pageImage;s.api.updateExportOptions({...s.defaults,fontSize:14});s.flush();s.failPage();await s.finish(1);assert.equal(s.api.exportPreview.pageImage,oldImage);assert(s.api.exportPreview.error);await s.api.saveExportPreview();assert.equal(s.saves(),0,'old page image is not proof that the current PDF was previewed');assert.equal(s.api.exportPreview.imageReady,false);await s.api.retryExportPreview();assert.equal(s.api.exportPreview.imageReady,true);assert.equal(s.api.exportPreview.error,'');s.api.closeExportPreview()})
+test('PDF dialog writes exactly the preview bytes after one print with resource issues', async () => {
+  const h = setup(), done = h.api.exportPdf()
+  await tick()
+  const pdf = await h.finish(0, [{ kind: 'image', source: 'absent.png', message: 'Missing' }])
+  await h.api.saveExportPreview()
+  assert.equal(await done, true)
+  assert.equal(h.pending.length, 1)
+  assert.equal(h.dialogs[0].defaultPath, 'A.pdf')
+  assert.deepEqual(Array.from(h.dialogs[0].filters[0].extensions), ['pdf'])
+  assert.equal(h.writes[0].bytes, pdf)
+  assert.deepEqual(fs.readFileSync(h.target), pdf)
+})
+
+test('cancelling Save As leaves the preview ready and an existing file untouched', async () => {
+  const { h, state } = await opened()
+  fs.writeFileSync(h.target, 'previous export')
+  const gate = h.holdDialog(), save = h.api.saveExportPreview()
+  gate.resolve({ canceled: true })
+  await save
+  assert.equal(state.imageReady && state.visible, true)
+  assert.equal(state.error, '')
+  assert.equal(fs.readFileSync(h.target, 'utf8'), 'previous export')
+  assert.equal(h.saves(), 0)
+})
+
+test('renderer fallback remains visible in the preflight issues', async () => {
+  const h = setup()
+  h.setFail()
+  void h.api.exportPdf()
+  await tick()
+  await h.finish()
+  assert(h.api.exportPreview.issues.some(x => x.kind === 'fallback'))
+})
+
+test('Retry after a write error saves the same preview', async () => {
+  const { h, done, pdf, state } = await opened()
+  fs.writeFileSync(h.target, 'previous export')
+  h.setSaveFail()
+  await h.api.saveExportPreview()
+  assert.equal(fs.readFileSync(h.target, 'utf8'), 'previous export')
+  assert(state.visible && state.error)
+  await h.api.retryExportPreview()
+  assert.equal(await done, true)
+  assert.equal(h.writes[0].bytes, pdf)
+  assert.equal(h.pending.length, 1)
+})
+
+test('Retry requests the failed page and never sends PDF bytes to the renderer', async () => {
+  const { h, state } = await opened()
+  h.failPage()
+  await h.api.showExportPage(2)
+  assert(state.error)
+  assert.equal(state.page, 1)
+  await h.api.retryExportPreview()
+  assert.equal(state.error, '')
+  assert.equal(state.page, 2)
+  assert.deepEqual(h.pageRequests.map(([session, layout, page]) => [typeof session, typeof layout, page]), [
+    ['string', 'string', 1], ['string', 'string', 2], ['string', 'string', 2]
+  ])
+  assert.equal(h.pending.length, 1)
+})
+
+test('unchanged settings and cached pages reuse the original render', async () => {
+  const { h, state } = await opened()
+  h.api.updateExportOptions({ ...h.defaults })
+  await h.flush()
+  for (const page of [2, 1, 2]) await h.api.showExportPage(page)
+  assert.equal(h.pending.length, 1)
+  assert.equal(h.pageCalls(), 2)
+  assert.equal(state.pageBusy, false)
+})
+
+test('returning to a cached layout bypasses an obsolete print and restores its savable bytes', async () => {
+  const { h, state, pdf } = await opened()
+  const image = state.pageImage
+  h.api.updateExportOptions({ ...h.defaults, fontSize: 14 })
+  await h.flush()
+  assert.equal(state.pageImage, image)
+  assert.equal(state.phase, 'previewing')
+  assert.equal(h.pending.length, 2)
+  h.api.updateExportOptions(h.defaults)
+  await h.flush()
+  assert.equal(state.imageReady, true)
+  assert.equal(h.pageCalls(), 1)
+  await h.finish(1)
+  await h.api.saveExportPreview()
+  assert.equal(h.writes[0].bytes, pdf)
+  assert.equal(h.pending.length, 2)
+})
+
+test('a previous image cannot authorize saving a failed layout', async () => {
+  const { h, state } = await opened()
+  const old = state.pageImage
+  h.api.updateExportOptions({ ...h.defaults, fontSize: 14 })
+  await h.flush()
+  h.failPage()
+  await h.finish(1)
+  assert.equal(state.pageImage, old)
+  assert.equal(state.imageReady, false)
+  await h.api.saveExportPreview()
+  assert.equal(h.saves(), 0)
+  await h.api.retryExportPreview()
+  assert.equal(state.imageReady, true)
+  assert.notEqual(state.pageImage, old)
+})
+
+test('release is scoped to the session and foreign frames cannot render, save or release', async () => {
+  const { h } = await opened()
+  const [session, layout] = h.pageRequests[0]
+  for (const event of [{ ...h.event, senderFrame: {} }, { sender: {}, senderFrame: {} }]) {
+    for (const name of ['previewExportPage', 'saveExportPreview', 'releaseExportPreview']) {
+      await assert.rejects(async () => h.handlers.get('app:' + name)(event, session, layout, 1), /active editor/)
+    }
+  }
+  await assert.rejects(h.bridge.saveExportPreview(session, Buffer.from('%PDF-fake'), 'fake.pdf'), /layout changed/)
+  assert.equal(h.dialogs.length, 0)
+  await h.bridge.releaseExportPreview('older session')
+  assert.equal((await h.bridge.previewExportPage(session, layout, 1)).page, 1)
+  const gate = h.holdDialog(), saving = h.bridge.saveExportPreview(session, layout, 'original.pdf')
+  h.sender.emit('destroyed')
+  gate.resolve({ filePath: 'stale.pdf' })
+  await assert.rejects(saving, /released|cancelled/)
+  await assert.rejects(h.bridge.previewExportPage(session, layout, 1), /released|cancelled/)
+  assert.equal(h.writes.length, 0)
+})
+
+test('layout changes invalidate pending page and Save As results even when the same layout is restored', async () => {
+  const { h } = await opened()
+  const [session, layout] = h.pageRequests[0]
+  const dialog = h.holdDialog(), paint = h.holdPage()
+  const page = h.bridge.previewExportPage(session, layout, 3)
+  const saving = h.bridge.saveExportPreview(session, layout, 'old.pdf')
+  const other = h.bridge.previewExport(session, { ...h.defaults, fontSize: 15 })
+  await tick()
+  await h.finish(1)
+  await other
+  await h.bridge.previewExport(session, h.defaults)
+  dialog.resolve({ filePath: 'stale.pdf' })
+  paint.resolve()
+  await Promise.all([assert.rejects(page, /layout changed/), assert.rejects(saving, /layout changed/)])
+  assert.equal(h.writes.length, 0)
+})

@@ -36,7 +36,7 @@ function deferred() {
 
 function updaterHarness(packaged = false, env = {}) {
   const updater = new EventEmitter()
-  const calls = { feeds: [], checks: 0, downloads: 0, installs: 0, timers: [], statuses: [] }
+  const calls = { loads: 0, feeds: [], checks: 0, downloads: 0, installs: 0, timers: [], statuses: [] }
   updater.setFeedURL = (feed) => calls.feeds.push(feed)
   updater.checkForUpdates = async () => {
     calls.checks++
@@ -51,7 +51,7 @@ function updaterHarness(packaged = false, env = {}) {
       BrowserWindow: { getAllWindows: () => [{ isDestroyed: () => false,
         webContents: { send: (_channel, status) => calls.statuses.push(status) } }] }
     },
-    'electron-updater': { autoUpdater: updater },
+    'electron-updater': { get autoUpdater() { calls.loads++; return updater } },
     '../../package.json': manifest,
     '../shared/i18n': dictionaries,
     './locale': { getLocale: () => 'zh-CN' }
@@ -64,6 +64,8 @@ function updaterHarness(packaged = false, env = {}) {
 test('dev checks the configured GitHub release feed and reports checking then up-to-date', async () => {
   const { api, updater, calls } = updaterHarness()
   assert.equal(api.getUpdateStatus().phase, 'idle')
+  assert.equal(calls.loads, 0, 'opening a document and reading update status must not load the updater')
+  const result = await api.checkForUpdatesManually()
   assert.equal(updater.forceDevUpdateConfig, true)
   assert.equal(updater.autoDownload, false)
   assert.equal(updater.autoInstallOnAppQuit, false)
@@ -71,7 +73,6 @@ test('dev checks the configured GitHub release feed and reports checking then up
   assert.equal(calls.feeds[0].owner, manifest.build.publish[0].owner)
   assert.equal(calls.feeds[0].repo, manifest.build.publish[0].repo)
   assert.equal(calls.timers.length, 0, 'development must not start background checks')
-  const result = await api.checkForUpdatesManually()
   assert.equal(calls.checks, 1)
   assert.ok(calls.statuses.some((status) => status.phase === 'checking'))
   assert.equal(result.phase, 'up-to-date')
@@ -105,7 +106,7 @@ test('dev discovers releases but download and restart remain blocked with inline
 test('packaged updates keep the packaged feed, show progress and preserve ready until restart', async () => {
   const { api, updater, calls } = updaterHarness(true)
   assert.equal(calls.feeds.length, 0, 'packaged app uses electron-builder app-update.yml')
-  assert.equal(updater.autoInstallOnAppQuit, true)
+  assert.equal(calls.loads, 0)
   assert.equal(calls.timers.length, 1)
   updater.checkForUpdates = async () => {
     calls.checks++
@@ -113,6 +114,7 @@ test('packaged updates keep the packaged feed, show progress and preserve ready 
     return { isUpdateAvailable: true, updateInfo: { version: '99.0.0' } }
   }
   await api.checkForUpdatesManually()
+  assert.equal(updater.autoInstallOnAppQuit, true)
   const download = deferred()
   updater.downloadUpdate = () => { calls.downloads++; return download.promise }
   const pending = api.downloadUpdate()
@@ -135,6 +137,17 @@ test('packaged updates keep the packaged feed, show progress and preserve ready 
   assert.equal(calls.downloads, 1)
   assert.equal(api.restartToUpdate(), true)
   assert.equal(calls.installs, 1)
+})
+
+test('scheduled check only loads the packaged updater while automatic checks are enabled', async () => {
+  const { api, calls } = updaterHarness(true)
+  api.setAutoCheckEnabled(false)
+  calls.timers[0]()
+  assert.equal(calls.loads, 0)
+  api.setAutoCheckEnabled(true)
+  calls.timers[0]()
+  await Promise.resolve()
+  assert.equal(calls.checks, 1)
 })
 
 test('result availability is respected even when updater events are absent', async () => {
@@ -243,8 +256,9 @@ test('available Help row can check again while the arrow downloads', async () =>
   assert.equal(downloads, 1)
 })
 
-test('installer failures are shown inline with the retry action preserved', () => {
+test('installer failures are shown inline with the retry action preserved', async () => {
   const { api, updater } = updaterHarness(true)
+  await api.checkForUpdatesManually()
   updater.emit('update-downloaded', { version: '99.0.0' })
   updater.quitAndInstall = () => { updater.emit('error', new Error('installer launch failed')) }
   assert.equal(api.restartToUpdate(), false)

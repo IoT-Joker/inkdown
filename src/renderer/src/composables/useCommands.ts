@@ -306,7 +306,7 @@ export function dispatchReadingShortcut(event: KeyboardEvent): void {
 export function installShortcutDispatcher(): () => void {
   const onKeydown = (event: KeyboardEvent): void => {
     const form = (event.target as HTMLElement | null)?.closest?.('input,textarea,select,[contenteditable="true"]')
-    if (state.viewMode === 'wysiwyg' && !form && (event.altKey && event.key === 'ArrowLeft' || (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a')) {
+    if (state.readingMode && !form && (event.altKey && event.key === 'ArrowLeft' || (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a')) {
       dispatchReadingShortcut(event); return
     }
     const captured = captureShortcut(event)
@@ -333,8 +333,8 @@ export function registerGlobalCommands(): void {
       state.sidebarVisible = !state.sidebarVisible
     },
     'view:toggleOutline': () => {
+      state.sidebarTab = state.sidebarVisible && state.sidebarTab === 'outline' ? 'files' : 'outline'
       state.sidebarVisible = true
-      state.sidebarTab = state.sidebarTab === 'outline' ? 'files' : 'outline'
     },
     // 三种视图循环：所见即所得 → 源码预览 → 纯源码 → 回到所见即所得
     'view:toggleSource': () => {

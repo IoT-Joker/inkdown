@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { htmlToVisualDocx } from './exportVisualDocx'
-import { withExportWindow, writeHtmlPdf } from './exportWindow'
+import { previewPdfPage, releasePdfPreview, withExportWindow, writeHtmlPdf } from './exportWindow'
 import { createServer } from 'node:http'
 import { inflateRawSync } from 'node:zlib'
 
@@ -22,6 +22,15 @@ export async function runExportCheck(win: BrowserWindow): Promise<boolean> {
   const width = nativeImage.createFromPath(join(process.cwd(), 'build/icon.png')).getSize().width
   let pass = new RegExp('/Width ' + width + '\\b').test(bytes.toString('latin1'))
   console.log('[export-check]', pass ? 'PASS' : 'FAIL', 'PDF embeds the actual local icon, not a broken-image placeholder:', pdf)
+  // The legacy HTML-to-PDF writer above and previously exported files must still
+  // open in the restricted reader. The fixture path is supplied by the native test runner.
+  const legacyPdf = process.env.INKDOWN_LEGACY_EXPORT_PDF ? await readFile(process.env.INKDOWN_LEGACY_EXPORT_PDF) : bytes
+  try {
+    const page = await previewPdfPage(legacyPdf, 1)
+    const readable = page.page === 1 && page.pageCount > 0 && page.image.startsWith('data:image/png')
+    pass &&= readable
+    console.log('[export-check]', readable ? 'PASS' : 'FAIL', 'Legacy PDF renders in the restricted reader')
+  } finally { await releasePdfPreview() }
   const scriptsBlocked = await withExportWindow('<script>window.INKDOWN_EXPORT_UNSAFE=1</script>' + html, (printer) => printer.webContents.executeJavaScript('window.INKDOWN_EXPORT_UNSAFE !== 1'))
   pass &&= scriptsBlocked
   console.log('[export-check]', scriptsBlocked ? 'PASS' : 'FAIL', 'Document scripts remain blocked, including before the HTML head')

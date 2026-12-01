@@ -15,6 +15,8 @@ export interface ExportIssue {
 
 export interface ExportPreviewResult { pdf: Uint8Array; issues: ExportIssue[] }
 
+export interface ExportPreviewLayout { layoutId: string; byteLength: number; issues: ExportIssue[] }
+
 /** A single rasterized PDF page; page numbers are 1-based. */
 export interface ExportPreviewPage { image: string; page: number; pageCount: number }
 

@@ -74,7 +74,7 @@ function load(file, deps = {}, globals = {}) {
 
 function fileHarness(bridge = {}) {
   const tab = { id: 'test', filePath: 'E:/docs/a.md', title: 'a.md', content: 'A', savedContent: 'original' }
-  const state = { tabs: [tab], activeId: tab.id }
+  const state = { tabs: [tab], activeId: tab.id, deferredSessionFiles: [] }
   const store = { state, settings: { lineEnding: 'lf' }, getActiveTab: () => tab,
     isDirty: (t) => t.content !== t.savedContent, pushRecent() {} }
   const api = { watch: async () => true, unwatch: async () => true, ...bridge }
@@ -91,17 +91,26 @@ function componentFunction(file, name) {
   return ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(ast)
 }
 
-function ipcHarness() {
+function ipcHarness(clipboard = {}) {
   const handlers = new Map()
   const ipc = load('src/main/ipc.ts', {
-    electron: { app: {}, dialog: {}, shell: {}, clipboard: {}, BrowserWindow: {}, ipcMain: { handle: (key, fn) => handlers.set(key, fn) } },
+    './recoveryIpc': { registerRecoveryIpc() {} },
+    electron: { app: {}, dialog: {}, shell: {}, clipboard, BrowserWindow: {}, ipcMain: { handle: (key, fn) => handlers.set(key, fn) } },
     './window': {}, './menu': {}, './locale': { getLocale: () => 'en' },
     '../shared/i18n': { translate: (_locale, key) => key }, './fileAssociation': {},
-    './updater': {}, './exportDocx': {}, './folderSearch': {}, './exportWindow': {}, './exportVisualDocx': {}
+    './updater': {}, './exportDocx': {}, './exportPreviewIpc': { registerExportPreviewIpc() {} }, './folderSearch': {}, './exportWindow': {}, './exportVisualDocx': {}
   }, { Buffer, console, process, setTimeout, clearTimeout })
   ipc.registerIpc()
   return handlers
 }
+
+test('clipboard write reports whether the requested text reached the clipboard', () => {
+  let stored = 'before'
+  const copy = ipcHarness({ writeText(value) { stored = value }, readText() { return stored } }).get('clipboard:writeText')
+  assert.equal(copy(null, '  example\n中文'), true)
+  const denied = ipcHarness({ writeText() {}, readText() { return '' } }).get('clipboard:writeText')
+  assert.equal(denied(null, 'unchanged content'), false)
+})
 
 test('source and split commands do not touch the hidden Muya document', async () => {
   for (const mode of ['source', 'split']) {
@@ -184,10 +193,41 @@ test('saving an older snapshot keeps edits made during the write dirty', async (
 })
 
 test('reopening a dirty file preserves its unsaved contents', async () => {
-  const h = fileHarness({ openFileDialog: async () => [{ filePath: 'E:/docs/a.md', content: 'disk' }] })
+  const h = fileHarness({ openFileDialog: async () => ['E:/docs/a.md'] })
   await h.files.openDialog()
   assert.equal(h.tab.content, 'A')
   assert.equal(h.tab.savedContent, 'original')
+})
+
+test('Ctrl+O shares guarded reads, skips cancellation and initializes each file mode', async () => {
+  const reads = []
+  const h = fileHarness({
+    openFileDialog: async () => ['E:/docs/large.md', 'E:/docs/small.md'],
+    readFile: async p => { reads.push(p); return p.endsWith('large.md') ? null : { content: 'ok', mtimeMs: 12 } }
+  })
+  h.store.settings.openInReadingMode = true
+  await h.files.openDialog()
+  assert.deepEqual(reads, ['E:/docs/large.md', 'E:/docs/small.md'])
+  assert.equal(h.state.tabs.length, 2)
+  assert.equal(h.state.tabs[1].readingMode, true)
+  assert.equal(h.state.tabs[1].mtimeMs, 12)
+})
+
+test('capped restore keeps the active file and continues the remaining batch without changing focus', async () => {
+  const read = []
+  const paths = Array.from({ length: 23 }, (_, i) => 'E:/docs/test-' + i + '.md')
+  const h = fileHarness({ exists: async () => true, readFile: async p => { read.push(p); return { content: p, mtimeMs: 1 } } })
+  h.state.tabs = []; h.state.activeId = ''
+  await h.files.restoreSessionFiles({ files: paths, activeFile: paths.at(-1) })
+  assert.equal(read[0], paths.at(-1))
+  assert.equal(read.length, 20)
+  assert.equal(h.state.tabs.find(t => t.id === h.state.activeId).filePath, paths.at(-1))
+  assert.deepEqual([...h.state.deferredSessionFiles], paths.slice(19, 22))
+  const active = h.state.activeId
+  await h.files.restoreMoreTabs()
+  assert.equal(h.state.activeId, active)
+  assert.equal(new Set(h.state.tabs.map(t => t.filePath)).size, 23)
+  assert.equal(h.state.deferredSessionFiles.length, 0)
 })
 
 test('overlapping saves run in order and the newest edit reaches disk', async () => {
@@ -245,23 +285,7 @@ test('a failed save reports the error and keeps the document dirty', async () =>
   assert.ok(h.state.notice)
 })
 
-test('recovery keeps dirty named and untitled documents and removes saved drafts', () => {
-  const data = new Map()
-  const localStorage = { getItem: (key) => data.get(key) ?? null, setItem: (key, value) => data.set(key, value), removeItem: (key) => data.delete(key) }
-  const store = load('src/renderer/src/store/index.ts', {
-    vue: { reactive: (value) => value, ref: (value) => ({ value }) },
-    '../../../shared/i18n': { translate: () => 'Untitled' },
-    '../composables/useI18n': { currentLocale: { value: 'en' } }
-  }, { localStorage })
-  assert.equal(typeof store.persistRecovery, 'function')
-  store.createTab({ filePath: 'E:/note.md', content: 'edited', savedContent: 'original' })
-  store.createTab({ content: 'untitled edits' })
-  store.persistRecovery()
-  assert.equal(store.loadRecovery().length, 2)
-  for (const tab of store.state.tabs) tab.savedContent = tab.content
-  store.persistRecovery()
-  assert.equal(store.loadRecovery().length, 0)
-})
+require('./recovery-storage-test')
 
 test('opening a background restored file never activates or rebuilds the current editor', async () => {
   const h = fileHarness({ readFile: async () => ({ content: 'Background body', mtimeMs: 10 }) })

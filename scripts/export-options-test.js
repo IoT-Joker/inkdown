@@ -230,12 +230,15 @@ test('preload and IPC preserve legacy return values while forwarding preview and
   const handlers = new Map()
   const calls = []
   const opened = []
+  const sender = Object.assign(new (require('node:events').EventEmitter)(), { isDestroyed: () => false, mainFrame: {} })
+  const event = { sender, senderFrame: sender.mainFrame }
   let cancel = false
   let rejectPdf = false
   const ipc = load('src/main/ipc.ts', {
+    './recoveryIpc': { registerRecoveryIpc() {} },
     electron: { app: {}, dialog: { showSaveDialog: async () => cancel ? { canceled: true } : { filePath: 'test.docx' } }, shell: { openExternal: async url => opened.push(url) }, clipboard: {}, BrowserWindow: {}, ipcMain: { handle: (key, fn) => handlers.set(key, fn) } },
     'node:fs': { ...require('node:fs'), promises: { writeFile: async () => {} } },
-    './window': { getMainWindow: () => null }, './menu': {}, './locale': { getLocale: () => 'en' }, '../shared/i18n': { translate: (_l, key) => key }, './fileAssociation': {}, './updater': {}, './folderSearch': {},
+    './window': { getMainWindow: () => ({ webContents: sender }) }, './menu': {}, './locale': { getLocale: () => 'en' }, '../shared/i18n': { translate: (_l, key) => key }, './fileAssociation': {}, './updater': {}, './folderSearch': {},
     './exportWindow': {
       releasePdfPreview: async () => { calls.push(['release']) },
       previewPdfPage: async (...args) => { calls.push(['page', ...args]); return { image: 'data:image/png;base64,fixture', page: 2, pageCount: 3 } },
@@ -250,25 +253,16 @@ test('preload and IPC preserve legacy return values while forwarding preview and
   assert.deepEqual(opened,['https://example.test','mailto:reader@example.test'])
   assert.ok(handlers.has('app:previewExport'), 'preview IPC handler is missing')
   let api
-  load('src/preload/index.ts', { electron: { contextBridge: { exposeInMainWorld: (_name, value) => { api = value } }, ipcRenderer: { invoke: (key, ...args) => handlers.get(key)(null, ...args) } } })
-  const preview = await api.previewExport('<h1>H</h1>', selected)
-  assert.ok(preview.pdf instanceof Uint8Array)
-  assert.equal(typeof api.previewExportPage, 'function', 'on-demand raster bridge is missing')
-  const raster = await api.previewExportPage(preview.pdf, 2)
+  load('src/preload/index.ts', { electron: { contextBridge: { exposeInMainWorld: (_name, value) => { api = value } }, ipcRenderer: { invoke: async (key, ...args) => handlers.get(key)(event, ...args) } } })
+  const session = await api.beginExportPreview('<h1>H</h1>')
+  const preview = await api.previewExport(session, selected)
+  assert.equal(typeof preview.layoutId, 'string')
+  assert.equal(preview.pdf, undefined)
+  const raster = await api.previewExportPage(session, preview.layoutId, 2)
   assert.equal(raster.page, 2)
   assert.equal(raster.pageCount, 3)
-  assert.equal(calls.at(-1)[0], 'page')
-  assert.equal(calls.at(-1)[2], 2)
-  assert.equal(typeof api.releaseExportPreview, 'function', 'release bridge is missing')
-  await api.releaseExportPreview()
-  assert.equal(calls.at(-1)[0], 'release')
-  const { EventEmitter } = require('node:events')
-  const sender = new EventEmitter()
-  sender.isDestroyed = () => false
-  await handlers.get('app:previewExportPage')({ sender }, preview.pdf, 1)
-  sender.emit('destroyed')
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(calls.at(-1)[0], 'release', 'destroying the sender must dispose its hidden raster viewer')
+  await api.releaseExportPreview(session)
+  await assert.rejects(api.previewExportPage(session, preview.layoutId, 1), /cancelled/)
   assert.equal(await api.exportPdf('test.pdf', '<p>P</p>', { ...selected, allowResourceFailures: true }), true)
   assert.deepEqual(plain(calls.at(-1)), ['pdf', 'test.pdf', '<p>P</p>', { ...selected, allowResourceFailures: true }])
   assert.equal(await api.exportDocx('md', 'test.docx', 'Title', '<p>Word</p>', selected), 'test.docx')
@@ -338,7 +332,10 @@ function rasterHarness({ hangLoad = false, fastTimers = false, pageCount = 3, im
 test('PDF rasterizer navigates requested page in a hidden sandbox and blocks unrelated resources', async () => {
   assert.ok(fs.existsSync(path.join(root, 'src/main/exportPdfPreview.ts')), 'dedicated PDF rasterizer is missing')
   const h = rasterHarness()
-  const result = await h.module.renderPdfPreviewPage(new Uint8Array(Buffer.from('%PDF-1.7\nfixture')), 2)
+  const pdf = process.env.INKDOWN_LEGACY_EXPORT_PDF
+    ? await fsp.readFile(process.env.INKDOWN_LEGACY_EXPORT_PDF)
+    : Buffer.from('%PDF-1.7\nfixture')
+  const result = await h.module.renderPdfPreviewPage(pdf, 2)
   assert.deepEqual(plain(result), { image: 'data:image/png;base64,fixture', page: 2, pageCount: 3 })
   const win = h.windows[0]
   assert.equal(win.config.show, false)
@@ -352,6 +349,7 @@ test('PDF rasterizer navigates requested page in a hidden sandbox and blocks unr
   assert.equal(h.requestAllowed('file:///C:/unrelated.txt'), false)
   assert.equal(h.requestAllowed('chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/main.js'), true)
   assert.equal(h.requestAllowed('chrome-extension://unrelated/main.js'), false)
+  assert.deepEqual(await fsp.readFile(require('node:url').fileURLToPath(win.url)), pdf)
   assert.equal(h.requestAllowed(win.url), true, 'the active document remains available for page reuse')
   await h.module.releasePdfPreview()
   assert.equal(h.requestAllowed(win.url), false, 'temporary PDF is no longer permitted after disposal')
@@ -376,15 +374,15 @@ test('PDF rasterizer validates bytes, clamps page selection, and bounds load fai
 const testPdf = suffix => new Uint8Array(Buffer.from('%PDF-1.7\n' + suffix))
 const waitUntil = async condition => { for (let i = 0; i < 200; i++) { if (condition()) return; await new Promise(resolve => setTimeout(resolve, 5)) } throw new Error('test condition timed out') }
 
-test('same PDF content reuses its viewer and cached pages skip navigation and capture', async () => {
+test('the immutable layout buffer reuses its viewer and cached pages skip navigation and capture', async () => {
   const h = rasterHarness({ fastTimers: true })
   const pdf = testPdf('reuse')
   try {
     await h.module.renderPdfPreviewPage(pdf, 1)
-    await h.module.renderPdfPreviewPage(new Uint8Array(pdf), 2)
+    await h.module.renderPdfPreviewPage(pdf, 2)
     const captures = h.calls.filter(([kind]) => kind === 'capture').length
     const navigations = h.calls.filter(([kind]) => kind === 'navigate').length
-    await h.module.renderPdfPreviewPage(new Uint8Array(pdf), 1)
+    await h.module.renderPdfPreviewPage(pdf, 1)
     assert.equal(h.windows.length, 1, 'page navigation must not reload the PDF viewer')
     assert.equal(h.calls.filter(([kind]) => kind === 'capture').length, captures)
     assert.equal(h.calls.filter(([kind]) => kind === 'navigate').length, navigations)
@@ -397,7 +395,7 @@ test('identical pending page requests collapse and different pages paint seriall
   const pdf = testPdf('serialize')
   try {
     const [first, duplicate, second] = await Promise.all([
-      h.module.renderPdfPreviewPage(pdf, 1), h.module.renderPdfPreviewPage(new Uint8Array(pdf), 1), h.module.renderPdfPreviewPage(pdf, 2)
+      h.module.renderPdfPreviewPage(pdf, 1), h.module.renderPdfPreviewPage(pdf, 1), h.module.renderPdfPreviewPage(pdf, 2)
     ])
     assert.deepEqual(plain(first), plain(duplicate))
     assert.equal(second.page, 2)
@@ -455,20 +453,21 @@ test('switching PDF content cancels the old painting and disposes the old temp f
 
 test('page LRU is bounded by both entry count and encoded image bytes', async () => {
   const h = rasterHarness({ fastTimers: true, pageCount: 20 })
+  const countPdf = testPdf('count'), largePdf = testPdf('bytes')
   try {
-    for (let page = 1; page <= 13; page++) await h.module.renderPdfPreviewPage(testPdf('count'), page)
+    for (let page = 1; page <= 13; page++) await h.module.renderPdfPreviewPage(countPdf, page)
     let captures = h.calls.filter(([kind]) => kind === 'capture').length
-    await h.module.renderPdfPreviewPage(testPdf('count'), 2)
+    await h.module.renderPdfPreviewPage(countPdf, 2)
     assert.equal(h.calls.filter(([kind]) => kind === 'capture').length, captures)
-    await h.module.renderPdfPreviewPage(testPdf('count'), 1)
+    await h.module.renderPdfPreviewPage(countPdf, 1)
     assert.equal(h.calls.filter(([kind]) => kind === 'capture').length, captures + 2, 'the least recently used thirteenth page must be evicted')
   } finally { await h.module.releasePdfPreview?.() }
   const large = rasterHarness({ fastTimers: true, imageSize: 7 * 1024 * 1024 })
   try {
-    await large.module.renderPdfPreviewPage(testPdf('bytes'), 1)
-    await large.module.renderPdfPreviewPage(testPdf('bytes'), 2)
+    await large.module.renderPdfPreviewPage(largePdf, 1)
+    await large.module.renderPdfPreviewPage(largePdf, 2)
     const captures = large.calls.filter(([kind]) => kind === 'capture').length
-    await large.module.renderPdfPreviewPage(testPdf('bytes'), 1)
+    await large.module.renderPdfPreviewPage(largePdf, 1)
     assert.equal(large.calls.filter(([kind]) => kind === 'capture').length, captures + 2, 'two 7 MiB images cannot both remain cached')
   } finally { await large.module.releasePdfPreview?.() }
 })

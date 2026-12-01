@@ -17,20 +17,20 @@ export async function runRecoveryTest(win: BrowserWindow, dir: string, phase: st
       window.__inkdownLoad('named recovered edits')
       await window.__inkdownCommands.execute('file:new')
       window.__inkdownLoad('untitled recovered edits')
-      app.persistRecovery()
+      if (!(await app.persistRecovery())) throw new Error('Recovery checkpoint failed')
       app.persistSession()
     })()`)
-    await new Promise((resolve) => setTimeout(resolve, 300))
     console.log('[recovery] OK: prepared named and untitled drafts')
     return true
   }
-  let result: { named: boolean; untitled: boolean; conflict: boolean } | undefined
+  let result: { named: boolean; untitled: boolean; conflict: boolean; attached: boolean } | undefined
   for (let i = 0; i < 80; i++) {
     result = await win.webContents.executeJavaScript(`(() => {
       const tabs = window.__inkdownApp.tabs()
       const named = tabs.find((tab) => tab.content === 'named recovered edits')
       return {
         named: !!named,
+        attached: named?.filePath === ${JSON.stringify(file)},
         untitled: tabs.some((tab) => !tab.filePath && tab.content === 'untitled recovered edits'),
         conflict: !!named && named.filePath === null && tabs.some((tab) => tab.content === 'external edit')
       }
@@ -40,7 +40,7 @@ export async function runRecoveryTest(win: BrowserWindow, dir: string, phase: st
   }
   const disk = await fs.readFile(file, 'utf8')
   const ok = !!result?.named && !!result.untitled &&
-    (phase === 'conflict' ? result.conflict && disk === 'external edit' : disk === 'disk original')
+    (phase === 'conflict' ? result.conflict && disk === 'external edit' : result.attached && disk === 'disk original')
   console.log(`[recovery] ${ok ? 'PASS' : 'FAIL'}: ${phase} ${JSON.stringify(result)}`)
   return ok
 }

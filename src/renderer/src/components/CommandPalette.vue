@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { state } from '../store'
 import {
   commandLabelKey,
@@ -69,19 +69,15 @@ watch(filtered, () => {
   activeIndex.value = 0
 })
 
-watch(
-  () => state.paletteVisible,
-  (visible) => {
-    if (visible) {
-      query.value = ''
-      activeIndex.value = 0
-      nextTick(() => inputRef.value?.focus())
-    }
-  }
-)
+let previousFocus: HTMLElement | null = null
+onMounted(() => {
+  previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  inputRef.value?.focus()
+})
 
 function close(): void {
   state.paletteVisible = false
+  if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true })
 }
 
 async function run(item: PaletteItem | undefined): Promise<void> {
@@ -91,7 +87,9 @@ async function run(item: PaletteItem | undefined): Promise<void> {
 }
 
 function onKeydown(e: KeyboardEvent): void {
+  if (e.isComposing || e.keyCode === 229) return
   if (e.key === 'Escape') {
+    e.preventDefault()
     close()
     return
   }
@@ -123,7 +121,7 @@ function scrollActiveIntoView(): void {
 
 <template>
   <div v-if="state.paletteVisible" class="palette-mask" @click.self="close">
-    <div class="palette">
+    <div class="palette" role="dialog" aria-modal="true" :aria-label="t('palette.title')">
       <div class="palette-input-row">
         <span class="palette-icon" aria-hidden="true">›</span>
         <input

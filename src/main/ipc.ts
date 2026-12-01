@@ -14,18 +14,15 @@ import {
   restartToUpdate,
   setAutoCheckEnabled
 } from './updater'
-import { markdownToDocx } from './exportDocx'
+import { registerExportPreviewIpc } from './exportPreviewIpc'
 import {
-  previewHtmlPdf,
-  previewPdfPage,
-  releasePdfPreview,
   writeHtmlPdf,
   printHtml
 } from './exportWindow'
-import { htmlToVisualDocx } from './exportVisualDocx'
 import type { ExportFileOptions } from '../shared/exportOptions'
 import { searchInFolder, type SearchOptions } from './folderSearch'
 import { randomUUID } from 'node:crypto'
+import { registerRecoveryIpc } from './recoveryIpc'
 
 const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg', '.avif'])
 /**
@@ -102,6 +99,7 @@ async function readDirTree(dir: string, depth: number): Promise<DirEntry[]> {
 }
 
 export function registerIpc(): void {
+  registerRecoveryIpc()
   // 语言：渲染层启动时读取，切换时写回并重建菜单
   ipcMain.handle('i18n:getLocale', () => getLocale())
   ipcMain.handle('i18n:setLocale', async (_e, locale: LocaleCode) => {
@@ -282,17 +280,11 @@ export function registerIpc(): void {
     const result = await dialog.showOpenDialog(win!, {
       properties: ['openFile', 'multiSelections'],
       filters: [
-        { name: 'Markdown', extensions: ['md', 'markdown', 'mdown', 'txt'] },
+        { name: 'Markdown', extensions: ['md', 'markdown', 'mdown', 'mkd', 'mkdn', 'mdx', 'txt'] },
         { name: translate(getLocale(), 'dialog.allFiles'), extensions: ['*'] }
       ]
     })
-    if (result.canceled) return []
-    return Promise.all(
-      result.filePaths.map(async (filePath) => ({
-        filePath,
-        content: await fsp.readFile(filePath, 'utf8')
-      }))
-    )
+    return result.canceled ? [] : result.filePaths
   })
 
   ipcMain.handle('dialog:openImage', async () => {
@@ -348,7 +340,14 @@ export function registerIpc(): void {
       })
       if (result.canceled || !result.filePath) return null
       try {
-        const buffer = html ? await htmlToVisualDocx(html, title, options) : await markdownToDocx(markdown, title)
+        let buffer: Buffer
+        if (html) {
+          const { htmlToVisualDocx } = await import('./exportVisualDocx')
+          buffer = await htmlToVisualDocx(html, title, options)
+        } else {
+          const { markdownToDocx } = await import('./exportDocx')
+          buffer = await markdownToDocx(markdown, title)
+        }
         await fsp.writeFile(result.filePath, buffer)
         return result.filePath
       } catch (err) {
@@ -382,7 +381,8 @@ export function registerIpc(): void {
   ipcMain.handle('clipboard:readText', () => clipboard.readText())
   ipcMain.handle('clipboard:writeText', (_e, text: string) => {
     clipboard.writeText(text)
-    return true
+    // The Windows backend can silently decline a write when the clipboard is busy.
+    return clipboard.readText() === text
   })
   ipcMain.handle('clipboard:readImage', () => {
     const image = clipboard.readImage()
@@ -443,35 +443,7 @@ export function registerIpc(): void {
     }
   )
 
-  /** Actual PDF bytes; errors reject, resource warnings accompany a usable preview. */
-  ipcMain.handle('app:previewExport', (_e, html: string, options: unknown) =>
-    previewHtmlPdf(html, options)
-  )
-
-  let previewOwner: Electron.WebContents | undefined
-  const watchedPreviewSenders = new WeakSet<Electron.WebContents>()
-  ipcMain.handle('app:previewExportPage', (_e, pdf: unknown, page: unknown) => {
-    const sender = _e?.sender
-    if (sender) {
-      if (sender.isDestroyed()) throw new Error('PDF preview sender was destroyed')
-      previewOwner = sender
-      if (!watchedPreviewSenders.has(sender)) {
-        watchedPreviewSenders.add(sender)
-        sender.once('destroyed', () => {
-          if (previewOwner !== sender) return
-          previewOwner = undefined
-          void releasePdfPreview().catch((error) => console.error('[releaseExportPreview]', error))
-        })
-      }
-    }
-    return previewPdfPage(pdf, page)
-  })
-
-  ipcMain.handle('app:releaseExportPreview', async (_e) => {
-    if (_e?.sender && previewOwner && _e.sender !== previewOwner) return
-    previewOwner = undefined
-    await releasePdfPreview()
-  })
+  registerExportPreviewIpc(getMainWindow)
 
   ipcMain.handle('app:getPath', (_e, name: 'home' | 'documents' | 'pictures' | 'userData') =>
     app.getPath(name)

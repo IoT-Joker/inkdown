@@ -3,14 +3,6 @@ import { resolve } from 'node:path'
 import { registerIpc } from './ipc'
 import { buildAppMenu, loadShortcutOverrides } from './menu'
 import { createWindow } from './window'
-import { runSelfCheck } from './selfCheck'
-import { captureScreenshots } from './screenshot'
-import { runFileTest, runSessionRestoreTest } from './fileTest'
-import { renderPdfToImages } from './renderPdf'
-import { captureEnglishScreenshot } from './screenshotEn'
-import { captureFindScreenshot } from './screenshotFind'
-import { makeIcons } from './makeIcons'
-import { runPerfInApp } from './perfCheck'
 import { loadLocale } from './locale'
 
 /** 进程启动时刻，用于 INKDOWN_PERF_PROBE 的冷启动计时。 */
@@ -27,14 +19,9 @@ import { getMainWindow } from './window'
 import {
   initUpdater,
   humanizeUpdateErrorForTest,
-  configureUpdaterFeed,
-  autoUpdater
+  configureUpdaterFeed
 } from './updater'
-import { markdownToDocx } from './exportDocx'
-import { runStabilityCheck } from './stabilityCheck'
-import { runExportCheck } from './exportCheck'
 import { installDiagnostics } from './diagnostics'
-import { runRecoveryTest } from './recoveryTest'
 
 /**
  * Inkdown 主进程入口。
@@ -635,6 +622,7 @@ async function probeDocx(): Promise<boolean> {
 
   const outPath = join(tmpdir(), `inkdown-docx-test-${Date.now()}.docx`)
   try {
+    const { markdownToDocx } = await import('./exportDocx')
     const buffer = await markdownToDocx(md, '导出测试标题')
     await fsp.writeFile(outPath, buffer)
     console.log('[docx] 已生成文件，大小:', buffer.length, 'bytes')
@@ -713,7 +701,7 @@ async function probeDocx(): Promise<boolean> {
  */
 async function probeUpdater(): Promise<boolean> {
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
-  configureUpdaterFeed()
+  const autoUpdater = configureUpdaterFeed()
 
   try {
     const result = await autoUpdater.checkForUpdates()
@@ -796,7 +784,7 @@ async function probeUpdater(): Promise<boolean> {
  * app.getVersion()，因此这里临时改写 app.getVersion 的返回值。
  */
 async function probeUpdateFlow(): Promise<boolean> {
-  configureUpdaterFeed()
+  const autoUpdater = configureUpdaterFeed()
 
   const fakeOld = process.env['INKDOWN_FAKE_OLD_VERSION'] || '0.0.1'
   const original = app.getVersion.bind(app)
@@ -1045,24 +1033,28 @@ app.whenReady().then(async () => {
 
   // INKDOWN_PERF_IN_APP=1：跑应用内性能基准（大文档、输入、主题、搜索、内存）
   if (process.env['INKDOWN_PERF_IN_APP']) {
+    const { runPerfInApp } = await import('./perfCheck')
     await runPerfInApp(win)
     app.exit(0)
     return
   }
 
   if (process.env['INKDOWN_RECOVERY_TEST']) {
+    const { runRecoveryTest } = await import('./recoveryTest')
     const ok = await runRecoveryTest(win, process.env['INKDOWN_RECOVERY_TEST'], process.env['INKDOWN_RECOVERY_PHASE'] ?? 'restore')
     app.exit(ok ? 0 : 1)
     return
   }
 
   if (process.env['INKDOWN_STABILITY_CHECK']) {
+    const { runStabilityCheck } = await import('./stabilityCheck')
     const ok = await runStabilityCheck(win)
     app.exit(ok ? 0 : 1)
     return
   }
 
   if (process.env['INKDOWN_EXPORT_CHECK']) {
+    const { runExportCheck } = await import('./exportCheck')
     const ok = await runExportCheck(win).catch((error) => { console.error('[export-check] FAIL:', error); return false })
     app.exit(ok ? 0 : 1)
     return
@@ -1070,6 +1062,7 @@ app.whenReady().then(async () => {
 
   // INKDOWN_SELF_CHECK=1 时执行端到端自检（用于 CI/验证），完成后自动退出
   if (process.env['INKDOWN_SELF_CHECK']) {
+    const { runSelfCheck } = await import('./selfCheck')
     const ok = await runSelfCheck(win)
     app.exit(ok ? 0 : 1)
     return
@@ -1078,6 +1071,7 @@ app.whenReady().then(async () => {
   // INKDOWN_SCREENSHOT=<目录> 时截取界面截图，用于人工核对视觉效果
   const shotDir = process.env['INKDOWN_SCREENSHOT']
   if (shotDir) {
+    const { captureScreenshots } = await import('./screenshot')
     const ok = await captureScreenshots(win, shotDir)
     app.exit(ok ? 0 : 1)
     return
@@ -1086,6 +1080,7 @@ app.whenReady().then(async () => {
   // INKDOWN_FILE_TEST=<目录> 时验证打开/编辑/保存/导出全链路
   const fileTestDir = process.env['INKDOWN_FILE_TEST']
   if (fileTestDir) {
+    const { runFileTest } = await import('./fileTest')
     const ok = await runFileTest(win, fileTestDir)
     app.exit(ok ? 0 : 1)
     return
@@ -1094,6 +1089,7 @@ app.whenReady().then(async () => {
   // INKDOWN_SESSION_TEST=<目录> 时验证会话恢复（需分两次启动进程）
   const sessionTestDir = process.env['INKDOWN_SESSION_TEST']
   if (sessionTestDir) {
+    const { runSessionRestoreTest } = await import('./fileTest')
     const ok = await runSessionRestoreTest(win, sessionTestDir)
     app.exit(ok ? 0 : 1)
     return
@@ -1102,6 +1098,7 @@ app.whenReady().then(async () => {
   // INKDOWN_SHOT_EN=<目录> 时截取英文界面截图，用于人工核对翻译效果
   const shotEnDir = process.env['INKDOWN_SHOT_EN']
   if (shotEnDir) {
+    const { captureEnglishScreenshot } = await import('./screenshotEn')
     const ok = await captureEnglishScreenshot(win, shotEnDir)
     app.exit(ok ? 0 : 1)
     return
@@ -1110,6 +1107,7 @@ app.whenReady().then(async () => {
   // INKDOWN_SHOT_FIND=<目录> 时截取查找栏截图
   const shotFindDir = process.env['INKDOWN_SHOT_FIND']
   if (shotFindDir) {
+    const { captureFindScreenshot } = await import('./screenshotFind')
     const ok = await captureFindScreenshot(win, shotFindDir)
     app.exit(ok ? 0 : 1)
     return
@@ -1118,6 +1116,7 @@ app.whenReady().then(async () => {
   // INKDOWN_MAKE_ICONS=<目录> 时生成应用图标（PNG + ICO）
   const iconDir = process.env['INKDOWN_MAKE_ICONS']
   if (iconDir) {
+    const { makeIcons } = await import('./makeIcons')
     const ok = await makeIcons(iconDir)
     app.exit(ok ? 0 : 1)
     return
@@ -1127,6 +1126,7 @@ app.whenReady().then(async () => {
   const renderPdf = process.env['INKDOWN_RENDER_PDF']
   if (renderPdf) {
     const outDir = process.env['INKDOWN_RENDER_PDF_OUT'] ?? '.tmp-pdf-render'
+    const { renderPdfToImages } = await import('./renderPdf')
     const ok = await renderPdfToImages(renderPdf, outDir)
     app.exit(ok ? 0 : 1)
     return

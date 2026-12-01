@@ -1,5 +1,4 @@
 import { BrowserWindow, session, webContents, type Session, type WebFrameMain } from 'electron'
-import { createHash } from 'node:crypto'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,9 +12,8 @@ const MAX_IMAGE_BYTES = 12 * 1024 * 1024
 let rasterSession: Session | undefined
 
 interface PdfPreviewDocument {
-  hash: string
+  source: Uint8Array
   generation: number
-  pdf?: Buffer
   before: Promise<void>
   dir?: string
   url?: string
@@ -82,7 +80,6 @@ function disposeDocument(doc: PdfPreviewDocument): Promise<void> {
   doc.cancel(new Error('PDF preview released or cancelled'))
   if (doc.url) activePdfs.delete(doc.url)
   if (doc.win && !doc.win.isDestroyed()) doc.win.destroy()
-  doc.pdf = undefined
   doc.pages.clear()
   doc.imageBytes = 0
   doc.pending.clear()
@@ -121,9 +118,8 @@ async function initialize(doc: PdfPreviewDocument): Promise<void> {
   doc.dir = await mkdtemp(join(tmpdir(), 'inkdown-pdf-preview-'))
   ensureCurrent(doc)
   const source = join(doc.dir, 'preview.pdf')
-  await writeFile(source, doc.pdf!)
+  await writeFile(source, doc.source)
   ensureCurrent(doc)
-  doc.pdf = undefined
   doc.url = pathToFileURL(source).href
   activePdfs.add(doc.url)
   doc.win = new BrowserWindow({
@@ -217,21 +213,19 @@ async function paintPage(doc: PdfPreviewDocument, requested: number): Promise<Ex
   return { ...result }
 }
 
-/** One content-addressed viewer; painting is serialized and duplicate requests join. */
+/** Internal callers retain the immutable byte array for the lifetime of a layout. */
 export async function renderPdfPreviewPage(input: unknown, requestedPage: unknown): Promise<ExportPreviewPage> {
   if (!ArrayBuffer.isView(input) || !(input instanceof Uint8Array) || input.byteLength < 5 || input.byteLength > 50 * 1024 * 1024) {
     throw new Error('PDF preview requires PDF bytes (up to 50 MiB)')
   }
-  const bytes = Buffer.from(input.buffer, input.byteOffset, input.byteLength)
-  if (bytes.subarray(0, 5).toString('ascii') !== '%PDF-') throw new Error('Invalid PDF preview data')
-  const hash = createHash('sha256').update(bytes).digest('hex')
+  if (Buffer.from(input.buffer, input.byteOffset, 5).toString('latin1') !== '%PDF-') throw new Error('Invalid PDF preview data')
   const requested = typeof requestedPage === 'number' && Number.isFinite(requestedPage) ? Math.max(1, Math.floor(requestedPage)) : 1
-  if (!current || current.hash !== hash || current.win?.isDestroyed()) {
+  if (!current || current.source !== input || current.win?.isDestroyed()) {
     const before = releasePdfPreview()
     let cancel!: (error: Error) => void
     const cancelled = new Promise<never>((_resolve, reject) => { cancel = reject })
     void cancelled.catch(() => {})
-    current = { hash, generation, pdf: Buffer.from(bytes), before, pageCount: 0, disposed: false,
+    current = { source: input, generation, before, pageCount: 0, disposed: false,
       cancelled, cancel, pages: new Map(), imageBytes: 0, pending: new Map() }
   }
   const doc = current

@@ -34,8 +34,7 @@ async function copyInfo(): Promise<void> {
     `Chromium ${versions.value.chromium}`,
     `Node ${versions.value.node}`
   ]
-  await window.inkdown.writeClipboardText(lines.join('\n'))
-  copied.value = true
+  copied.value = await window.inkdown.writeClipboardText(lines.join('\n'))
   window.setTimeout(() => (copied.value = false), 1800)
 }
 

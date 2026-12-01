@@ -19,9 +19,9 @@ const openingFiles = new Map<string, Promise<void>>()
  */
 const MAX_RESTORE_TABS = 20
 
-function pathKey(path: string): string {
+export function pathKey(path: string): string {
   const normalized = path.replace(/\\/g, '/').replace(/\/$/, '')
-  return /^[a-z]:/i.test(normalized) ? normalized.toLowerCase() : normalized
+  return /^(?:[a-z]:|\/\/)/i.test(normalized) ? normalized.toLowerCase() : normalized
 }
 
 function belongsTo(path: string | null, parent: string): boolean {
@@ -53,14 +53,9 @@ export function useFile() {
       const { content, mtimeMs } = file
       const tab = createTabFromFile(filePath, content, mtimeMs)
       state.tabs.push(tab)
-      if (activate) {
-        state.activeId = tab.id
-        // 打开已有文档默认进入阅读模式（设置里可关）。
-        // 只在所见即所得视图下生效：源码/分栏本身就是编辑视图，
-        // 阅读态在那种视图下没有意义（会被视图切换逻辑清掉）。
-        if (settings.openInReadingMode && state.viewMode === 'wysiwyg') {
-          state.readingMode = true
-        }
+      if (activate) state.activeId = tab.id
+      if (state.deferredSessionFiles.length) {
+        state.deferredSessionFiles = state.deferredSessionFiles.filter(path => pathKey(path) !== key)
       }
       void window.inkdown.watch(filePath)
       pushRecent(filePath)
@@ -79,39 +74,54 @@ export function useFile() {
   async function restoreSessionFiles(session: { files: string[]; activeFile?: string | null }): Promise<void> {
     const activeBefore = state.activeId
     let lastOpened: Tab | undefined
-    const files = session.files.slice(0, MAX_RESTORE_TABS)
-    const skipped = session.files.length - files.length
+    const activeFile = session.activeFile
+    const requestedKey = activeFile ? pathKey(activeFile) : null
+    const unique = new Map(session.files.map(path => [pathKey(path), path]))
+    const ordered = [...unique.values()]
+    if (requestedKey && unique.has(requestedKey)) {
+      ordered.splice(ordered.findIndex(path => pathKey(path) === requestedKey), 1)
+      ordered.unshift(unique.get(requestedKey)!)
+    }
+    const files = ordered.slice(0, MAX_RESTORE_TABS)
+    state.deferredSessionFiles = ordered.slice(MAX_RESTORE_TABS)
     for (const filePath of files) {
       try {
         if (!(await window.inkdown.exists(filePath))) continue
         await openPath(filePath, { activate: false })
         lastOpened = state.tabs.find(tab => tab.filePath && pathKey(tab.filePath) === pathKey(filePath))
+        if (lastOpened && !activeBefore && !state.activeId && requestedKey === pathKey(filePath)) {
+          state.activeId = lastOpened.id
+        }
       } catch { /* Missing or unavailable files must not prevent restoring others. */ }
     }
-    const activeFile = session.activeFile
     const requested = activeFile ? state.tabs.find(tab => tab.filePath && pathKey(tab.filePath) === pathKey(activeFile)) : undefined
     const target = requested ?? (lastOpened && state.tabs.includes(lastOpened) ? lastOpened : state.tabs.at(-1))
     // Do not steal focus if the user has already selected another tab while I/O ran.
     if (target && state.activeId === activeBefore) state.activeId = target.id
-    // 告诉用户还有多少标签没自动恢复，避免让人以为会话丢失
-    if (skipped > 0) {
-      state.notice = { text: t('session.skipped', { count: skipped, limit: MAX_RESTORE_TABS }) }
+    // Retain the user's tab order even though the visible document loaded first.
+    const rank = new Map(session.files.map((path, i) => [pathKey(path), i]))
+    const restored = state.tabs.filter(tab => tab.filePath && rank.has(pathKey(tab.filePath)))
+      .sort((a, b) => rank.get(pathKey(a.filePath!))! - rank.get(pathKey(b.filePath!))!)
+    let index = 0
+    state.tabs = state.tabs.map(tab => tab.filePath && rank.has(pathKey(tab.filePath)) ? restored[index++] : tab)
+  }
+
+  async function restoreMoreTabs(): Promise<void> {
+    for (const path of state.deferredSessionFiles.slice(0, MAX_RESTORE_TABS)) {
+      try {
+        if (await window.inkdown.exists(path)) await openPath(path, { activate: false })
+        state.deferredSessionFiles = state.deferredSessionFiles.filter(p => pathKey(p) !== pathKey(path))
+      } catch (error) {
+        state.notice = { text: t('file.openFailed', { name: baseName(path), error: String(error) }) }
+      }
     }
   }
 
   async function openDialog(): Promise<void> {
-    const files = await window.inkdown.openFileDialog()
-    for (const f of files) {
-      const existing = state.tabs.find((t) => t.filePath && pathKey(t.filePath) === pathKey(f.filePath))
-      if (existing) {
-        state.activeId = existing.id
-      } else {
-        const tab = createTabFromFile(f.filePath, f.content, 0)
-        state.tabs.push(tab)
-        state.activeId = tab.id
-      }
-      window.inkdown.watch(f.filePath)
-      pushRecent(f.filePath)
+    const paths: string[] = await window.inkdown.openFileDialog()
+    for (const path of paths) {
+      try { await openPath(path) }
+      catch (error) { state.notice = { text: t('file.openFailed', { name: baseName(path), error: String(error) }) } }
     }
   }
 
@@ -224,7 +234,7 @@ export function useFile() {
     return true
   }
 
-  return { openPath, restoreSessionFiles, openDialog, saveTab, saveAll, confirmClose, openFolder, refreshWorkspace, renamePath, removePath }
+  return { openPath, restoreSessionFiles, restoreMoreTabs, openDialog, saveTab, saveAll, confirmClose, openFolder, refreshWorkspace, renamePath, removePath }
 }
 
 export function baseName(p: string): string {
@@ -243,6 +253,7 @@ function createTabFromFile(filePath: string, content: string, mtimeMs: number): 
     mtimeMs,
     cursor: null,
     scrollTop: 0,
+    readingMode: settings.openInReadingMode,
     readingHistory: []
   }
 }

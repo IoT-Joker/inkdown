@@ -10,7 +10,17 @@ if (!process.versions.electron) {
  const {app,BrowserWindow,session,dialog}=require('electron'),fs=require('node:fs'),path=require('node:path'),root=process.env.INKDOWN_EXPORT_UI_ROOT,output=process.env.INKDOWN_EXPORT_UI_OUTPUT
  const wait=ms=>new Promise(r=>setTimeout(r,ms)),checks=[];process.env.INKDOWN_NO_SESSION_RESTORE='1';process.env.INKDOWN_NO_SESSION_PERSIST='1'
  app.on('session-created',s=>s.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*']},(_d,cb)=>cb({cancel:true})))
- dialog.showSaveDialog=async(_w,o)=>({canceled:false,filePath:path.join(output,path.basename(o.defaultPath||'export.pdf'))})
+ let printed=0, lastPrinted, pdfDialog, savedPdf, savedWord
+ app.on('browser-window-created',(_event,win)=>{
+   const wc=win.webContents, print=wc.printToPDF.bind(wc)
+   wc.printToPDF=async options=>{const bytes=await print(options);printed++;lastPrinted=bytes;return bytes}
+ })
+ dialog.showSaveDialog=async(_w,o)=>{
+   const filePath=path.join(output,Date.now()+'-'+path.basename(o.defaultPath))
+   if(o.defaultPath.endsWith('.pdf')){pdfDialog=o;savedPdf=filePath}
+   if(o.defaultPath.endsWith('.docx'))savedWord=filePath
+   return {canceled:false,filePath}
+ }
  require(path.join(root,'out/main/index.js'))
  app.whenReady().then(async()=>{
   let win;for(let i=0;i<150;i++){win=BrowserWindow.getAllWindows()[0];if(win&&await win.webContents.executeJavaScript('!!window.__inkdownCommands&&!!window.__inkdownApp?.tabs().length').catch(()=>false))break;await wait(100)}
@@ -34,14 +44,18 @@ if (!process.versions.electron) {
   await run(()=>void window.__inkdownCommands.execute('file:exportPdf'));await wait(300)
   check('last paper and font options persist when reopened',await run(()=>document.querySelector('[data-export="pageSize"]').value==='A5'&&Number(document.querySelector('[data-export="fontSize"]').value)===14&&document.querySelector('.export-settings input[type=checkbox]').checked))
   for(let i=0;i<400;i++){if(await run(()=>!!document.querySelector('.export-pdf-preview')&&!document.querySelector('.export-dialog [aria-busy="true"]')))break;await wait(100)}
-  await run(()=>document.querySelector('.export-save').click());for(let i=0;i<150&&!fs.readdirSync(output).some(n=>n.endsWith('.pdf'));i++)await wait(100)
-  const pdf=fs.readdirSync(output).find(n=>n.endsWith('.pdf'));check('direct export writes PDF',!!pdf)
-  const data=fs.readFileSync(path.join(output,pdf));check('PDF is A5 and retains heading outline',data.includes(Buffer.from('/Outlines'))&&(()=>{const m=data.toString('latin1').match(/\/MediaBox\s*\[0 0 ([\d.]+) ([\d.]+)\]/);return m&&Math.abs(Number(m[1])-419.53)<1.1&&Math.abs(Number(m[2])-595.28)<1.1})())
+  const previewPrints=printed, previewBytes=lastPrinted
+  await run(()=>document.querySelector('.export-save').click());for(let i=0;i<150&&await run(()=>!!document.querySelector('.export-dialog'));i++)await wait(100)
+  check('PDF Save As offers the PDF filter',pdfDialog?.filters?.[0]?.extensions?.join(',')==='pdf')
+  check('direct export writes PDF',!!savedPdf&&fs.existsSync(savedPdf))
+  const data=fs.readFileSync(savedPdf)
+  check('saving writes the exact preview without printing again',printed===previewPrints&&data.equals(previewBytes))
+  check('PDF is A5 and retains heading outline',data.includes(Buffer.from('/Outlines'))&&(()=>{const m=data.toString('latin1').match(/\/MediaBox\s*\[0 0 ([\d.]+) ([\d.]+)\]/);return m&&Math.abs(Number(m[1])-419.53)<1.1&&Math.abs(Number(m[2])-595.28)<1.1})())
   await run(()=>{window.__inkdownLoad('# Clean document\n\nExport body');void window.__inkdownCommands.execute('file:exportDocx')});await wait(700)
   check('Word also opens export preview',await run(()=>!!document.querySelector('.export-dialog')))
   for(let i=0;i<100;i++){if(await run(()=>!document.querySelector('.export-save')?.disabled))break;await wait(100)}
-  await run(()=>document.querySelector('.export-save').click());for(let i=0;i<150&&!fs.readdirSync(output).some(n=>n.endsWith('.docx'));i++)await wait(100)
-  check('Word writes from preview settings',fs.readdirSync(output).some(n=>n.endsWith('.docx')))
+  await run(()=>document.querySelector('.export-save').click());for(let i=0;i<150&&await run(()=>!!document.querySelector('.export-dialog'));i++)await wait(100)
+  check('Word writes from preview settings',!!savedWord&&fs.existsSync(savedWord))
   await run(()=>void window.__inkdownCommands.execute('file:exportHtml'));await wait(600)
   check('HTML explains print preview scope',await run(()=>!!document.querySelector('.export-format-note')?.textContent));await run(()=>document.querySelector('.export-close').click())
   await run(()=>{window.__inkdownLoad('# Long export\n\n'+Array.from({length:70},(_,i)=>'Paragraph '+i+' — This document tests actual PDF pagination and navigation.').join('\n\n'));void window.__inkdownCommands.execute('file:exportPdf')})

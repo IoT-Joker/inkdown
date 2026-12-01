@@ -280,6 +280,10 @@ const fileSafety: Record<LocaleCode, Dict> = {
     'notice.recoveredDrafts': '已恢复 {count} 份未保存草稿，请确认后保存。',
     'notice.reloadDirty': '重新加载将放弃当前未保存的修改，是否继续？',
     'recovery.title': '{name}（恢复草稿）',
+    'recovery.readError': '部分恢复草稿未能读取。请保留应用数据目录，重启后可再次尝试恢复。',
+    'recovery.writeError': '未能更新恢复草稿。请保存文档，或检查磁盘空间后重试。',
+    'recovery.retry': '重试',
+    'recovery.finishError': '退出时未能清理部分恢复草稿，下次启动时可能会再次显示。',
     'pref.orbOpacity': '圆盘不透明度',
     'pref.orbFontSize': '圆盘字号',
     'pref.orbAnimations': '圆盘展开动画'
@@ -290,6 +294,10 @@ const fileSafety: Record<LocaleCode, Dict> = {
     'notice.recoveredDrafts': 'Recovered {count} unsaved drafts. Review and save them.',
     'notice.reloadDirty': 'Reloading will discard unsaved changes. Continue?',
     'recovery.title': '{name} (Recovered)',
+    'recovery.readError': 'Some recovery drafts could not be read. Keep the app data folder and restart Inkdown to try again.',
+    'recovery.writeError': 'Could not update recovery drafts. Save your documents, or check disk space and retry.',
+    'recovery.retry': 'Retry',
+    'recovery.finishError': 'Some recovery drafts could not be cleared on exit. They may reappear next time.',
     'pref.orbOpacity': 'Palette opacity',
     'pref.orbFontSize': 'Palette font size',
     'pref.orbAnimations': 'Palette animation'
@@ -316,8 +324,8 @@ const inlineUpdate: Record<LocaleCode, Dict> = {
 }
 
 const reading: Record<LocaleCode, Dict> = {
-  'zh-CN': { 'reading.linkUnavailable': '无法打开此文档链接。', 'reading.back': '返回', 'reading.copy': '复制选中文字', 'reading.selectAll': '全选正文', 'reading.notice': '阅读模式不可修改文档，请切换到源码或源码预览编辑。' },
-  en: { 'reading.linkUnavailable': 'This document link could not be opened.', 'reading.back': 'Back', 'reading.copy': 'Copy selected text', 'reading.selectAll': 'Select all text', 'reading.notice': 'Reading mode protects the document. Switch to Source or Split preview to edit.' }
+  'zh-CN': { 'reading.linkUnavailable': '无法打开此文档链接。', 'reading.back': '返回', 'reading.copy': '复制选中文字', 'reading.copyCode': '复制代码', 'reading.codeCopied': '代码已复制', 'reading.copyCodeFailed': '复制代码失败', 'reading.selectAll': '全选正文', 'reading.notice': '阅读模式不可修改文档，请切换到源码或源码预览编辑。' },
+  en: { 'reading.linkUnavailable': 'This document link could not be opened.', 'reading.back': 'Back', 'reading.copy': 'Copy selected text', 'reading.copyCode': 'Copy code', 'reading.codeCopied': 'Code copied', 'reading.copyCodeFailed': 'Could not copy code', 'reading.selectAll': 'Select all text', 'reading.notice': 'Reading mode protects the document. Switch to Source or Split preview to edit.' }
 }
 
 const printDict: Record<LocaleCode, Dict> = {
@@ -327,7 +335,9 @@ const printDict: Record<LocaleCode, Dict> = {
     'file.largeDetail': '该文件 {size} MB，超过 {limit} MB。打开后可能需要较长时间渲染，界面会暂时无响应。是否继续？',
     'file.largeContinue': '仍然打开',
     'file.largeCancel': '取消',
-    'session.skipped': '已恢复 {limit} 个标签；另有 {count} 个未自动打开，可在最近文件中手动打开。',
+    'tab.documents': '打开的文档',
+    'session.restoreMore': '继续恢复（剩余 {count}）',
+    'file.openFailed': '无法打开 {name}。{error}',
     'pref.openInReadingMode': '打开文档时进入阅读模式',
     'pref.openInReadingModeHint': '新建的空文档仍为编辑状态'
   },
@@ -338,8 +348,9 @@ const printDict: Record<LocaleCode, Dict> = {
       'This file is {size} MB, over the {limit} MB limit. It may take a long time to render and the window may stop responding. Continue?',
     'file.largeContinue': 'Open anyway',
     'file.largeCancel': 'Cancel',
-    'session.skipped':
-      'Restored {limit} tabs; {count} more were not opened automatically — you can open them from Recent.',
+    'tab.documents': 'Open documents',
+    'session.restoreMore': 'Restore more ({count} left)',
+    'file.openFailed': 'Could not open {name}. {error}',
     'pref.openInReadingMode': 'Open documents in reading mode',
     'pref.openInReadingModeHint': 'New empty documents stay editable'
   }

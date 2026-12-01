@@ -19,6 +19,8 @@ const zhCN: Dict = {
   // 应用
   'app.name': 'Inkdown',
   'app.tagline': '专注写作的 Markdown 编辑器',
+  'reading.resume': '继续阅读',
+  'reading.navigation': '阅读导航',
 
   // 菜单
   'menu.file': '文件',
@@ -196,6 +198,8 @@ const zhCN: Dict = {
   'sidebar.filter': '按名称筛选…',
   'sidebar.noFolder': '尚未打开文件夹',
   'sidebar.noHeadings': '当前文档没有标题',
+  'sidebar.searchHeadings': '搜索章节标题',
+  'sidebar.noMatchingHeadings': '没有匹配的章节',
   'sidebar.collapseAll': '收起所有子标题',
   'sidebar.collapseAllShort': '全部收起',
   'sidebar.expandAll': '展开所有子标题',
@@ -329,6 +333,8 @@ const zhCN: Dict = {
 const en: Dict = {
   'app.name': 'Inkdown',
   'app.tagline': 'A focused Markdown editor',
+  'reading.resume': 'Continue reading',
+  'reading.navigation': 'Reading navigation',
 
   'menu.file': 'File',
   'menu.file.new': 'New',
@@ -502,6 +508,8 @@ const en: Dict = {
   'sidebar.filter': 'Filter by name…',
   'sidebar.noFolder': 'No folder opened',
   'sidebar.noHeadings': 'This document has no headings',
+  'sidebar.searchHeadings': 'Search headings',
+  'sidebar.noMatchingHeadings': 'No matching headings',
   'sidebar.collapseAll': 'Collapse all sub-headings',
   'sidebar.collapseAllShort': 'Collapse',
   'sidebar.expandAll': 'Expand all sub-headings',

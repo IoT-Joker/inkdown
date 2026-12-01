@@ -410,8 +410,13 @@ defineExpose({ close })
   text-align: left;
   cursor: pointer;
 }
-.menu-item:hover {
+.menu-item:hover,
+.menu-item:focus-visible {
   background: var(--ty-hover);
+}
+.menu-bar button:focus-visible {
+  outline: 2px solid var(--ty-accent);
+  outline-offset: -2px;
 }
 .menu-check {
   flex: none;
@@ -445,7 +450,8 @@ defineExpose({ close })
   max-height: 60vh;
   overflow-y: auto;
 }
-.menu-sub:hover > .menu-sub-panel {
+.menu-sub:hover > .menu-sub-panel,
+.menu-sub:focus-within > .menu-sub-panel {
   display: block;
 }
 .menu-sub-trigger {

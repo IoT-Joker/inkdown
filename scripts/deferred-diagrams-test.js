@@ -6,12 +6,21 @@ function setup(fallback=false){
  const children=new Set(),rootNode={isConnected:true,parentElement:{},contains:n=>children.has(n)},idle=new Map();let serial=0,observer,mutate
  class IO{constructor(cb){this.cb=cb;this.nodes=new Set();observer=this}observe(n){if(this.nodes.has(n))return;this.nodes.add(n);queueMicrotask(()=>{if(this.nodes.has(n))this.cb([{target:n,isIntersecting:n.visible}])})}unobserve(n){this.nodes.delete(n)}disconnect(){this.nodes.clear()}show(n,value=true){n.visible=value;this.cb([{target:n,isIntersecting:value}])}}
  class MO{constructor(cb){mutate=cb}observe(){}disconnect(){}}
- const exports={};vm.runInNewContext('(function(exports){'+source+'})',{IntersectionObserver:fallback?undefined:IO,MutationObserver:MO,window:{requestIdleCallback:fn=>{idle.set(++serial,fn);return serial},cancelIdleCallback:id=>idle.delete(id)},Promise})(exports)
+ const listeners=new Map(),timers=new Map();let clock=1000
+ const exports={};vm.runInNewContext('(function(exports){'+source+'})',{IntersectionObserver:fallback?undefined:IO,MutationObserver:MO,performance:{now:()=>clock},window:{addEventListener:(name,fn)=>listeners.set(name,fn),removeEventListener:name=>listeners.delete(name),setTimeout:(fn,delay)=>{timers.set(++serial,{fn,at:clock+delay});return serial},clearTimeout:id=>timers.delete(id),requestIdleCallback:fn=>{idle.set(++serial,fn);return serial},cancelIdleCallback:id=>idle.delete(id)},Promise})(exports)
  const scheduler=new exports.DeferredDiagrams(rootNode)
- return {scheduler,rootNode,idle,add(visible=false){const n={visible};children.add(n);return n},remove(n){children.delete(n);mutate()},show(n,value=true){observer.show(n,value)},async flush(){const entry=idle.entries().next().value;if(entry){idle.delete(entry[0]);entry[1]()}await tick()}}
+ return {scheduler,rootNode,idle,scroll(){listeners.get('scroll')?.()},advance(ms){clock+=ms;for(const [id,t] of timers)if(t.at<=clock){timers.delete(id);t.fn()}},add(visible=false){const n={visible};children.add(n);return n},remove(n){children.delete(n);mutate()},show(n,value=true){observer.show(n,value)},async flush(){const entry=idle.entries().next().value;if(entry){idle.delete(entry[0]);entry[1]()}await tick()}}
 }
 test('offscreen charts do no rendering work',async()=>{const h=setup(),target=h.add();let calls=0;const p=h.scheduler.schedule(target,async()=>{calls++});await tick();await h.flush();assert.equal(calls,0);h.scheduler.dispose();await p})
 test('visible rendering waits for an idle turn',async()=>{const h=setup(),target=h.add(true);let calls=0;const p=h.scheduler.schedule(target,async()=>{calls++});await tick();assert.equal(calls,0);await h.flush();await p;assert.equal(calls,1);h.scheduler.dispose()})
+test('scroll starting after scheduling postpones the visible diagram',async()=>{
+ const h=setup(),target=h.add(true);let calls=0
+ const pending=h.scheduler.schedule(target,async()=>{calls++})
+ await tick();h.scroll();await h.flush()
+ assert.equal(calls,0)
+ h.advance(170);await h.flush();await pending
+ assert.equal(calls,1);h.scheduler.dispose()
+})
 test('visible charts render serially and yield between jobs',async()=>{const h=setup(),a=h.add(true),b=h.add(true),calls=[];let finish;const first=h.scheduler.schedule(a,()=>new Promise(r=>{calls.push('a');finish=r}));const second=h.scheduler.schedule(b,async()=>{calls.push('b')});await tick();await h.flush();assert.deepEqual(calls,['a']);await h.flush();assert.deepEqual(calls,['a']);finish();await first;await tick();assert.deepEqual(calls,['a']);await h.flush();await second;assert.deepEqual(calls,['a','b']);h.scheduler.dispose()})
 test('replacing a queued visible chart runs only its latest source',async()=>{const h=setup(),target=h.add(true),calls=[];const first=h.scheduler.schedule(target,async()=>{calls.push('old')});await tick();const second=h.scheduler.schedule(target,async()=>{calls.push('new')});await first;await tick();await h.flush();assert.deepEqual(calls,['new']);await second;h.scheduler.dispose()})
 test('removing a queued block cancels its render and releases its waiter',async()=>{const h=setup(),target=h.add();let calls=0;const p=h.scheduler.schedule(target,async()=>{calls++});h.remove(target);await p;await h.flush();assert.equal(calls,0);h.scheduler.dispose()})

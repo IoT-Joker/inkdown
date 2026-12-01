@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { DEFAULT_EXPORT_OPTIONS, normalizeExportOptions, applyExportOptionsToHtml, type ExportOptions, type ExportIssue, type ExportPreviewResult, type ExportPreviewPage } from '../../../shared/exportOptions'
+import { DEFAULT_EXPORT_OPTIONS, normalizeExportOptions, applyExportOptionsToHtml, type ExportOptions, type ExportIssue } from '../../../shared/exportOptions'
 import { translate } from '../../../shared/i18n'
 import { currentLocale } from './useI18n'
 import '../../../shared/i18nExport'
@@ -174,153 +174,131 @@ export function loadExportOptions(): ExportOptions {
 export const exportPreview = reactive({
   visible: false, format: 'pdf' as ExportFormat, title: '', name: '', markdown: '', html: '',
   options: loadExportOptions(), issues: [] as ExportIssue[],
-  phase: 'building' as 'building' | 'previewing' | 'ready' | 'saving', error: '', pdfUrl: '',
-  pdfBytes: new Uint8Array(), pageImage: '', imageReady: false, page: 1, pageCount: 1, pageBusy: false
+  phase: 'building' as 'building' | 'previewing' | 'ready' | 'saving', error: '',
+  pageImage: '', imageReady: false, page: 1, pageCount: 1, pageBusy: false
 })
+
 let requestId = 0
 let pageRequestId = 0
+let sessionId = ''
+let layoutId = ''
+let failedPage = 1
+let saveFailed = false
 let previewTimer: ReturnType<typeof setTimeout> | undefined
 let resolveExport: ((saved: boolean) => void) | undefined
+let snapshot: ReturnType<typeof getActiveTab>
 let renderIssues: ExportIssue[] = []
-interface PreviewLayout { result: ExportPreviewResult; pages: Map<number, ExportPreviewPage> }
-const layouts = new Map<string, PreviewLayout>()
-let activeLayout: PreviewLayout | undefined
-let documentEpoch = 0
-let pdfRunning = false
-let queuedPreview: { id: number; epoch: number; key: string; html: string; options: ExportOptions } | null = null
-const layoutKey = (options: ExportOptions): string => JSON.stringify(normalizeExportOptions(options))
-function trimLayouts(): void {
-  const cost = (): number => [...layouts.values()].reduce((total, entry) => total + entry.result.pdf.byteLength + [...entry.pages.values()].reduce((bytes, page) => bytes + page.image.length * 2, 0), 0)
-  while (layouts.size > 1 && (layouts.size > 3 || cost() > 24 * 1024 * 1024)) {
-    const oldest = [...layouts].find(([, entry]) => entry !== activeLayout)?.[0]
-    if (!oldest) break
-    layouts.delete(oldest)
-  }
-}
 
-function releasePdf(clearImage = true): void {
-  if (exportPreview.pdfUrl) URL.revokeObjectURL(exportPreview.pdfUrl)
-  exportPreview.pdfUrl = ''
-  exportPreview.pdfBytes = new Uint8Array()
+function invalidateLayout(): void {
+  layoutId = ''
+  ++pageRequestId
   exportPreview.imageReady = false
-  if (clearImage) exportPreview.pageImage = ''
-  activeLayout = undefined
-  pageRequestId++
+  exportPreview.pageBusy = false
+  saveFailed = false
+  failedPage = 1
 }
 
 export function closeExportPreview(saved = false): void {
   if (exportPreview.phase === 'saving' && !saved) return
-  requestId++
-  documentEpoch++
-  queuedPreview = null
-  layouts.clear()
-  const release = window.inkdown.releaseExportPreview
-  if (release) void release().catch(() => {})
+  ++requestId
+  invalidateLayout()
   if (previewTimer) clearTimeout(previewTimer)
   previewTimer = undefined
+  if (sessionId) void window.inkdown.releaseExportPreview(sessionId).catch(() => {})
+  sessionId = ''
+  snapshot = undefined
   exportPreview.visible = false
-  releasePdf()
+  exportPreview.pageImage = ''
   resolveExport?.(saved)
   resolveExport = undefined
 }
 
-async function displayLayout(entry: PreviewLayout): Promise<void> {
-  releasePdf(false)
-  activeLayout = entry
-  exportPreview.pdfBytes = new Uint8Array(entry.result.pdf)
-  exportPreview.pdfUrl = URL.createObjectURL(new Blob([new Uint8Array(entry.result.pdf)], { type: 'application/pdf' }))
-  exportPreview.issues = [...renderIssues, ...entry.result.issues]
-  await showExportPage(1)
+function reportError(error: unknown): void {
+  exportPreview.error = error instanceof Error ? error.message : String(error)
+  exportPreview.phase = 'ready'
 }
 
-/** Serialize expensive PDF jobs, retaining only the newest pending settings. */
 async function generatePreview(id: number): Promise<void> {
-  if (id !== requestId || !exportPreview.visible) return
-  const options = normalizeExportOptions(exportPreview.options)
-  const cached = layouts.get(layoutKey(options))
-  if (cached) {
-    queuedPreview = null
-    layouts.delete(layoutKey(options))
-    layouts.set(layoutKey(options), cached)
-    await displayLayout(cached)
-    return
-  }
-  queuedPreview = { id, epoch: documentEpoch, key: layoutKey(options), html: exportPreview.html, options }
-  if (pdfRunning) return
-  pdfRunning = true
+  if (id !== requestId || !sessionId) return
   try {
-    while (queuedPreview) {
-      const work = queuedPreview
-      queuedPreview = null
-      if (work.id !== requestId || work.epoch !== documentEpoch || !exportPreview.visible) continue
-      try {
-        let entry = layouts.get(work.key)
-        if (!entry) {
-          const result = await window.inkdown.previewExport(work.html, work.options)
-          if (work.epoch !== documentEpoch || !exportPreview.visible) continue
-          entry = { result: { pdf: new Uint8Array(result.pdf), issues: result.issues }, pages: new Map() }
-        }
-        layouts.delete(work.key)
-        layouts.set(work.key, entry)
-        trimLayouts()
-        if (work.id !== requestId || work.epoch !== documentEpoch || !exportPreview.visible) continue
-        await displayLayout(entry)
-      } catch (error) {
-        if (work.id !== requestId || work.epoch !== documentEpoch || !exportPreview.visible) continue
-        exportPreview.error = error instanceof Error ? error.message : String(error)
-        exportPreview.phase = 'ready'
-      }
-    }
-  } finally { pdfRunning = false }
+    const result = await window.inkdown.previewExport(sessionId, normalizeExportOptions(exportPreview.options))
+    if (id !== requestId) return
+    layoutId = result.layoutId
+    exportPreview.issues = [...renderIssues, ...result.issues]
+    await showExportPage(1)
+  } catch (error) {
+    if (id === requestId) reportError(error)
+  }
 }
 
 export async function showExportPage(page: number): Promise<void> {
-  if (!exportPreview.visible || !exportPreview.pdfBytes.length || !activeLayout) return
-  const id = ++pageRequestId, documentId = requestId, epoch = documentEpoch, entry = activeLayout
+  if (!exportPreview.visible || !layoutId || exportPreview.phase === 'saving') return
+  const id = ++pageRequestId
   exportPreview.pageBusy = true
+  exportPreview.error = ''
+  saveFailed = false
   try {
-    let result = entry.pages.get(page)
-    if (!result) {
-      result = await window.inkdown.previewExportPage(new Uint8Array(exportPreview.pdfBytes), page)
-      if (epoch !== documentEpoch) return
-      entry.pages.set(result.page, result)
-      while (entry.pages.size > 1 && (entry.pages.size > 10 || [...entry.pages.values()].reduce((sum, page) => sum + page.image.length * 2, 0) > 8 * 1024 * 1024)) entry.pages.delete(entry.pages.keys().next().value!)
-      trimLayouts()
-    }
-    if (id !== pageRequestId || documentId !== requestId || !exportPreview.visible) return
-    exportPreview.error = ''
+    const result = await window.inkdown.previewExportPage(sessionId, layoutId, page)
+    if (id !== pageRequestId) return
     exportPreview.imageReady = true
     exportPreview.pageImage = result.image
     exportPreview.page = result.page
     exportPreview.pageCount = result.pageCount
     exportPreview.phase = 'ready'
   } catch (error) {
-    if (id !== pageRequestId || documentId !== requestId || !exportPreview.visible) return
-    exportPreview.error = error instanceof Error ? error.message : String(error)
-    exportPreview.phase = 'ready'
+    if (id !== pageRequestId) return
+    failedPage = page
+    exportPreview.imageReady = false
+    reportError(error)
   } finally {
     if (id === pageRequestId) exportPreview.pageBusy = false
+  }
+}
+
+async function buildPreview(id: number): Promise<void> {
+  if (!snapshot) return
+  exportPreview.phase = 'building'
+  try {
+    const collected: ExportIssue[] = []
+    const html = await buildHtml(collected, snapshot)
+    if (id !== requestId) return
+    const opened = await window.inkdown.beginExportPreview(html)
+    if (id !== requestId) {
+      void window.inkdown.releaseExportPreview(opened).catch(() => {})
+      return
+    }
+    sessionId = opened
+    exportPreview.html = html
+    renderIssues = collected
+    exportPreview.issues = [...renderIssues]
+    exportPreview.phase = 'previewing'
+    await generatePreview(id)
+  } catch (error) {
+    if (id === requestId) reportError(error)
   }
 }
 
 export async function retryExportPreview(): Promise<void> {
   if (!exportPreview.visible || exportPreview.phase !== 'ready' || exportPreview.pageBusy) return
   exportPreview.error = ''
+  if (saveFailed) return saveExportPreview()
   exportPreview.phase = 'previewing'
-  if (exportPreview.pdfBytes.length && activeLayout) await showExportPage(1)
-  else await generatePreview(++requestId)
+  if (!sessionId) await buildPreview(++requestId)
+  else if (!layoutId) await generatePreview(++requestId)
+  else await showExportPage(failedPage)
 }
 
 export function updateExportOptions(options: ExportOptions): void {
+  if (exportPreview.phase === 'saving') return
   const normalized = normalizeExportOptions(options)
-  if (layoutKey(normalized) === layoutKey(exportPreview.options)) return
+  if (JSON.stringify(normalized) === JSON.stringify(exportPreview.options)) return
   exportPreview.options = normalized
-  try { localStorage.setItem(OPTIONS_KEY, JSON.stringify(exportPreview.options)) } catch { /* Storage may be unavailable. */ }
-  if (!exportPreview.visible || !exportPreview.html || exportPreview.phase === 'saving') return
+  try { localStorage.setItem(OPTIONS_KEY, JSON.stringify(normalized)) } catch { /* Storage may be unavailable. */ }
+  if (!sessionId) return
   const id = ++requestId
   exportPreview.phase = 'previewing'
   exportPreview.error = ''
-  releasePdf(false)
+  invalidateLayout()
   if (previewTimer) clearTimeout(previewTimer)
   previewTimer = setTimeout(() => { previewTimer = undefined; void generatePreview(id) }, 250)
 }
@@ -329,44 +307,25 @@ async function openExportPreview(format: ExportFormat): Promise<boolean> {
   if (exportPreview.phase === 'saving') return false
   const tab = getActiveTab()
   if (!tab) return false
-  const snapshot = { ...tab }
   closeExportPreview()
-  const id = ++requestId
+  snapshot = { ...tab }
   Object.assign(exportPreview, { visible: true, format, title: snapshot.title, name: exportName(format), markdown: snapshot.content,
-    html: '', issues: [], phase: 'building', error: '', page: 1, pageCount: 1, pageBusy: false, options: loadExportOptions() })
-  renderIssues = []
+    html: '', issues: [], phase: 'building', error: '', page: 1, pageCount: 1, options: loadExportOptions() })
   const finished = new Promise<boolean>(resolve => { resolveExport = resolve })
-  const collected: ExportIssue[] = []
-  try {
-    const html = await buildHtml(collected, snapshot)
-    if (id !== requestId || !exportPreview.visible) return finished
-    exportPreview.html = html
-    renderIssues = collected
-    exportPreview.issues = [...renderIssues]
-    exportPreview.phase = 'previewing'
-    void generatePreview(id)
-  } catch (error) {
-    if (id === requestId && exportPreview.visible) {
-      exportPreview.error = error instanceof Error ? error.message : String(error)
-      exportPreview.phase = 'ready'
-    }
-  }
+  void buildPreview(++requestId)
   return finished
 }
 
 export async function saveExportPreview(): Promise<void> {
-  if (exportPreview.phase !== 'ready' || !exportPreview.imageReady || !exportPreview.pageImage || exportPreview.pageBusy || !exportPreview.pdfUrl) return
+  if (exportPreview.phase !== 'ready' || !exportPreview.imageReady || !layoutId || exportPreview.pageBusy) return
   exportPreview.phase = 'saving'
   exportPreview.error = ''
+  saveFailed = false
   try {
     const options = { ...normalizeExportOptions(exportPreview.options), allowResourceFailures: true }
-    let saved = false
+    let saved: boolean
     if (exportPreview.format === 'pdf') {
-      const target = await window.inkdown.saveAsDialog(exportPreview.name)
-      if (target) {
-        saved = await window.inkdown.exportPdf(target, exportPreview.html, options)
-        if (!saved) throw new Error(et('export.saveError'))
-      }
+      saved = await window.inkdown.saveExportPreview(sessionId, layoutId, exportPreview.name)
     } else if (exportPreview.format === 'docx') {
       saved = !!await window.inkdown.exportDocx(exportPreview.markdown, exportPreview.name, exportPreview.title, exportPreview.html, options)
     } else {
@@ -374,7 +333,8 @@ export async function saveExportPreview(): Promise<void> {
     }
     if (saved) closeExportPreview(true)
   } catch (error) {
-    exportPreview.error = error instanceof Error ? error.message : String(error)
+    saveFailed = true
+    reportError(error)
   } finally {
     exportPreview.phase = 'ready'
   }

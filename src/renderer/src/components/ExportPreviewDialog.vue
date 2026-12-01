@@ -84,14 +84,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard, true))
             <p class="export-format-note">{{ model.format === 'pdf' ? t('export.pdfNote') : model.format === 'docx' ? t('export.wordNote') : t('export.htmlNote') }}</p>
           </aside>
           <div class="export-preview-pane" :aria-busy="busy">
-            <div v-if="model.pageImage" class="export-page-stage"><img class="export-pdf-preview" :src="model.pageImage" :alt="t('export.preview')" /><div class="export-page-nav"><button :disabled="busy || model.page <= 1" :aria-label="t('export.previousPage')" @click="showExportPage(model.page - 1)">‹</button><span>{{ model.page }} / {{ model.pageCount }}</span><button :disabled="busy || model.page >= model.pageCount" :aria-label="t('export.nextPage')" @click="showExportPage(model.page + 1)">›</button></div></div>
+            <div v-if="model.pageImage" class="export-page-stage"><img class="export-pdf-preview" :src="model.pageImage" :alt="t('export.preview')" /><div class="export-page-nav"><button :disabled="busy || !model.imageReady || model.page <= 1" :aria-label="t('export.previousPage')" @click="showExportPage(model.page - 1)">‹</button><span>{{ model.page }} / {{ model.pageCount }}</span><button :disabled="busy || !model.imageReady || model.page >= model.pageCount" :aria-label="t('export.nextPage')" @click="showExportPage(model.page + 1)">›</button></div></div>
             <div v-else class="export-preview-placeholder" role="status"><span v-if="busy" class="export-spinner" />{{ busy ? t('export.generating') : t('export.noPreview') }}</div>
             <div v-if="busy && model.pageImage" class="export-updating" role="status"><span class="export-spinner" />{{ t('export.updating') }}</div>
             <div v-else-if="model.pageImage && !model.imageReady" class="export-updating" role="status">{{ t('export.outdated') }}</div>
           </div>
         </div>
         <div v-if="model.error" class="export-error" role="alert"><span>{{ model.error }}</span><button class="ty-btn" :disabled="busy" @click="retryExportPreview">{{ t('export.retry') }}</button></div>
-        <footer class="export-footer"><span role="status">{{ busy ? t('export.generating') : model.imageReady ? t('export.ready') : t('export.noPreview') }}</span><button class="ty-btn" :disabled="model.phase === 'saving'" @click="closeExportPreview()">{{ t('export.cancel') }}</button><button class="ty-btn export-save" :disabled="busy || !model.imageReady || !model.pageImage || !model.pdfUrl" @click="saveExportPreview">{{ model.phase === 'saving' ? t('export.saving') : t('export.save') }}</button></footer>
+        <footer class="export-footer"><span role="status">{{ busy ? t('export.generating') : model.imageReady ? t('export.ready') : t('export.noPreview') }}</span><button class="ty-btn" :disabled="model.phase === 'saving'" @click="closeExportPreview()">{{ t('export.cancel') }}</button><button class="ty-btn export-save" :disabled="busy || !model.imageReady || !model.pageImage" @click="saveExportPreview">{{ model.phase === 'saving' ? t('export.saving') : t('export.save') }}</button></footer>
       </section>
     </div>
   </Teleport>

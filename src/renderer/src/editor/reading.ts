@@ -1,3 +1,5 @@
+import type { ReadingBookmark } from './readingPosition'
+
 export interface ReadingPosition { top: number; left: number; column?: number }
 export interface ReadingHeading { slug: string; githubSlug: string }
 
@@ -51,13 +53,14 @@ export class ReadingHistory {
   pop(): ReadingPosition | undefined { return this.entries.pop() }
 }
 
-export function readingHeadingAliases(headings: ReadingHeading[]): Map<string, number> {
+export function readingHeadingAliases(headings: ReadingHeading[], canonical?: string[]): Map<string, number> {
   const result = new Map<string, number>(), used = new Set<string>()
   headings.forEach((item, index) => {
     const base = item.githubSlug || 'heading'
     let slug = base, suffix = 0
     while (used.has(slug)) slug = `${base}-${++suffix}`
     used.add(slug)
+    canonical?.push(slug)
     if (!result.has(slug)) result.set(slug, index)
     if (item.slug && !result.has(item.slug)) result.set(item.slug, index)
   })
@@ -77,7 +80,15 @@ export function readingChapterAt(headings: { x: number; y: number }[], position:
   return headings.length ? Math.max(0, lo - 1) : -1
 }
 
+const copyButtonSelector = 'pre.mu-code-block > code.mu-code > a.mu-code-copy'
+
+function readingCopyButton(event: Event): HTMLElement | null {
+  return event.target instanceof Element ? event.target.closest<HTMLElement>('[data-reading-copy-title]') : null
+}
+
 interface ReadingOptions {
+  copyCode: (button: HTMLElement) => void
+  copyCodeLabel: () => string
   active: () => boolean
   headings: () => ReadingHeading[]
   pages: () => { step: number; last: number } | null
@@ -96,7 +107,10 @@ export class ReadingDocument {
   private dirty = true
   private frame: number | null = null
   private disposed = false
+  private hasCopyControls = false
   private maxTop = 0
+  private columnOrigin = 0
+  private chapterIds: string[] = []
   private mutations: MutationObserver
   private resize: ResizeObserver | null = null
   private removers: (() => void)[] = []
@@ -106,24 +120,43 @@ export class ReadingDocument {
     // 构造时按当前态同步只读；不再无条件加锁，
     // 否则编辑器一创建就失去编辑能力。
     this.syncReadOnly(options.active())
-    root.classList.add('is-reading-document')
     root.tabIndex = 0
     const on = (target: EventTarget, name: string, listener: EventListener, capture = false): void => {
       target.addEventListener(name, listener, capture)
       this.removers.push(() => target.removeEventListener(name, listener, capture))
     }
     for (const name of ['mousedown','mouseup','mousemove','pointerdown','pointerup','dblclick','beforeinput','input','paste','cut','drop','dragover']) {
-      on(root, name, event => { if (options.active()) guardReadingEvent(event) }, true)
+      on(root, name, event => {
+        if (!options.active()) return
+        if (name === 'mousedown' && readingCopyButton(event)) event.preventDefault()
+        guardReadingEvent(event)
+      }, true)
     }
     on(root, 'keydown', event => {
       if (!options.active()) return
       // Native arrows, copy, browser selection and scrolling keep their defaults.
       guardReadingEvent(event)
-      options.shortcut(event as KeyboardEvent)
+      const key = event as KeyboardEvent
+      if ((key.key === 'Enter' || key.key === ' ') && !key.ctrlKey && !key.metaKey && !key.altKey && !key.shiftKey) {
+        const button = readingCopyButton(event)
+        if (button) {
+          event.preventDefault()
+          if (!key.repeat) options.copyCode(button)
+          return
+        }
+      }
+      options.shortcut(key)
     }, true)
     on(root, 'click', event => {
       if (!options.active()) return
       const target = event.target instanceof Element ? event.target : null
+      const copy = readingCopyButton(event)
+      if (copy) {
+        event.preventDefault()
+        guardReadingEvent(event)
+        options.copyCode(copy)
+        return
+      }
       const reference = target?.closest<HTMLElement>('sup.mu-inline-footnote-identifier')
       const backlink = target?.closest<HTMLElement>('.mu-footnote-backlink')
       if (reference || backlink) {
@@ -163,7 +196,7 @@ export class ReadingDocument {
       for (const record of records) {
         if (record.type === 'childList') {
           for (const node of record.addedNodes) if (node instanceof HTMLElement) this.lock(node)
-        } else if (record.attributeName === 'contenteditable' && record.target instanceof HTMLElement) this.lock(record.target)
+        } else if ((record.attributeName === 'contenteditable' || record.attributeName === 'disabled') && record.target instanceof HTMLElement) this.lock(record.target)
         const element = record.target instanceof Element ? record.target : record.target.parentElement
         if (!element?.closest('.mu-line-numbers-rows') && record.attributeName !== 'contenteditable' && record.attributeName !== 'disabled') layout = true
       }
@@ -189,6 +222,15 @@ export class ReadingDocument {
     if (!this.options.active()) return
     const nodes = [element, ...element.querySelectorAll<HTMLElement>('[contenteditable],input,textarea,select,button')]
     for (const node of nodes) {
+      // Muya already renders this anchor. Promote only a real code block's control.
+      if (node.classList.contains('mu-code-copy') && node.matches(copyButtonSelector)) {
+        node.dataset.readingCopyTitle ??= node.title
+        node.tabIndex = 0
+        node.setAttribute('role', 'button')
+        node.title = this.options.copyCodeLabel()
+        node.setAttribute('aria-label', node.title)
+        this.hasCopyControls = true
+      }
       if ((node === this.root || node.hasAttribute('contenteditable')) && node.getAttribute('contenteditable') !== 'false') {
         if (!this.lockedEditable.has(node)) this.lockedEditable.set(node, node.getAttribute('contenteditable'))
         node.setAttribute('contenteditable', 'false')
@@ -212,14 +254,24 @@ export class ReadingDocument {
    * 表现就是「切回编辑了却打不了字」。
    */
   unlock(): void {
+    if (this.hasCopyControls) {
+      for (const button of this.root.querySelectorAll<HTMLElement>('[data-reading-copy-title]')) {
+        button.title = button.dataset.readingCopyTitle!
+        delete button.dataset.readingCopyTitle
+        button.removeAttribute('role')
+        button.removeAttribute('tabindex')
+        button.removeAttribute('aria-label')
+      }
+      this.hasCopyControls = false
+    }
     for (const [node, original] of this.lockedEditable) {
-      if (!node.isConnected) continue
+      if (!this.root.contains(node)) continue
       if (original === null) node.removeAttribute('contenteditable')
       else node.setAttribute('contenteditable', original)
     }
     this.lockedEditable.clear()
     for (const node of this.lockedDisabled) {
-      if (node.isConnected) node.removeAttribute('disabled')
+      if (this.root.contains(node)) node.removeAttribute('disabled')
     }
     this.lockedDisabled = []
   }
@@ -229,14 +281,18 @@ export class ReadingDocument {
     if (reading) {
       this.lock(this.root)
       this.root.classList.add('is-reading-document')
-      // 文档可能刚被 setContent 重建，MutationObserver 的回调还没跑；
-      // 这里再锁一次，确保新建的内容块也是 contenteditable=false。
-      queueMicrotask(() => {
-        if (!this.disposed && this.options.active()) this.lock(this.root)
-      })
     } else {
       this.unlock()
       this.root.classList.remove('is-reading-document')
+    }
+  }
+
+  refreshCopyCodeLabels(): void {
+    if (!this.hasCopyControls) return
+    const label = this.options.copyCodeLabel()
+    for (const button of this.root.querySelectorAll<HTMLElement>('[data-reading-copy-title]')) {
+      button.title = label
+      button.setAttribute('aria-label', label)
     }
   }
 
@@ -258,13 +314,77 @@ export class ReadingDocument {
     this.dirty = false
     const bounds = this.scroller.getBoundingClientRect()
     this.maxTop = Math.max(0,this.scroller.scrollHeight - this.scroller.clientHeight)
+    this.columnOrigin = this.root.getBoundingClientRect().left - bounds.left + this.scroller.scrollLeft
     this.headings = readingHeadingElements(this.root).map(element => {
       const rect = element.getBoundingClientRect()
       return { element, x: rect.left - bounds.left + this.scroller.scrollLeft, y: rect.top - bounds.top + this.scroller.scrollTop }
     })
-    this.aliases = readingHeadingAliases(this.options.headings())
+    this.chapterIds = []
+    this.aliases = readingHeadingAliases(this.options.headings(), this.chapterIds)
     this.headings.forEach((h, index) => { if (h.element.id && !this.aliases.has(h.element.id)) this.aliases.set(h.element.id,index) })
   }
+  private chapterStart(index: number, step: number): number {
+    const h = this.headings[index]
+    return step ? Math.max(0, Math.floor((h.x - this.columnOrigin + 1) / step)) : Math.max(0, h.y - 30)
+  }
+
+  // Several headings can share one column. Use the first at the viewport start
+  // and the next distinct column as the end of the section.
+  private headingBoundary(offset: number, step: number, inclusive: boolean): number {
+    let lo = 0, hi = this.headings.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      const value = this.chapterStart(mid, step)
+      if (value < offset || (inclusive && value === offset)) lo = mid + 1
+      else hi = mid
+    }
+    return lo
+  }
+
+  private sectionEnd(start: number, step: number, limit: number): number {
+    const next = this.headingBoundary(start, step, true)
+    return next < this.headings.length ? Math.min(limit, this.chapterStart(next, step)) : limit
+  }
+
+  captureBookmark(pages = this.options.pages()): ReadingBookmark | null {
+    const step = pages?.step ?? 0
+    const offset = step ? Math.round(this.scroller.scrollLeft / step) : this.scroller.scrollTop
+    if (offset <= (step ? 0 : 48)) return null
+    this.measure()
+    const limit = pages ? pages.last - 1 : this.maxTop
+    if (limit <= 0) return null
+    const at = Math.min(offset, limit)
+    let index = this.headingBoundary(at, step, false)
+    if (index === this.headings.length || this.chapterStart(index, step) !== at) index--
+    const id = this.chapterIds[index]
+    const start = index >= 0 ? this.chapterStart(index, step) : 0
+    const end = this.sectionEnd(start, step, limit)
+    return {
+      heading: id && id.length <= 512 ? id : null,
+      fraction: end > start ? (at - start) / (end - start) : 0,
+      progress: at / limit
+    }
+  }
+
+  resumeBookmark(mark: ReadingBookmark): boolean {
+    if (!this.options.active()) return false
+    this.measure()
+    const pages = this.options.pages(), step = pages?.step ?? 0
+    const limit = pages ? pages.last - 1 : this.maxTop
+    if (limit <= 0) return false
+    const index = mark.heading === null ? -1 : this.chapterIds.indexOf(mark.heading)
+    let offset = mark.progress * limit
+    if (index >= 0 && index < this.headings.length) {
+      const start = this.chapterStart(index, step)
+      offset = start + mark.fraction * Math.max(0, this.sectionEnd(start, step, limit) - start)
+    }
+    offset = Math.round(Math.min(limit, Math.max(0, offset)))
+    const target = step ? { top: 0, left: offset * step, column: offset } : { top: offset, left: 0 }
+    this.history.record(this.position(), target)
+    this.move(target)
+    return true
+  }
+
   position(): ReadingPosition {
     const pages = this.options.pages()
     return { top: this.scroller.scrollTop, left: this.scroller.scrollLeft, ...(pages?.step ? { column: Math.round(this.scroller.scrollLeft / pages.step) } : {}) }
@@ -286,8 +406,7 @@ export class ReadingDocument {
     const pages = this.options.pages(), from = this.position()
     const position: ReadingPosition = { top: pages ? 0 : Math.max(0,heading.y - 30), left: 0 }
     if (pages?.step) {
-      const origin = this.root.getBoundingClientRect().left - this.scroller.getBoundingClientRect().left + this.scroller.scrollLeft
-      position.column = Math.min(pages.last - 1,Math.max(0,Math.floor((heading.x - origin + 1) / pages.step)))
+      position.column = Math.min(pages.last - 1, this.chapterStart(index, pages.step))
       position.left = position.column * pages.step
     }
     this.history.record(from,position)

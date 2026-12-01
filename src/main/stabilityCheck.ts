@@ -5,6 +5,8 @@ import { join } from 'node:path'
 
 /** Exercise real table plugins, including events arriving after their anchor changed. */
 export async function runStabilityCheck(win: BrowserWindow): Promise<boolean> {
+  // Exercise foreground timings even when another window covers the test runner.
+  win.webContents.setBackgroundThrottling(false)
   for (let i = 0; i < 80; i++) {
     if (await win.webContents.executeJavaScript('!!window.__inkdownCommands && !!window.__inkdownApp?.activeTab()').catch(() => false)) break
     await new Promise((resolve) => setTimeout(resolve, 100))
@@ -305,7 +307,8 @@ export async function runStabilityCheck(win: BrowserWindow): Promise<boolean> {
           '\\x60\\x60\\x60vega-lite\\n{"data":{"values":[{"x":"A","y":2}]},"mark":"bar","encoding":{"x":{"field":"x","type":"nominal"},"y":{"field":"y","type":"quantitative"}}}\\n\\x60\\x60\\x60\\n\\nTail paragraph'
         window.__inkdownLoad(markdown)
         const body = document.querySelector('.split-preview-body')
-        for (let i = 0; i < 80 && body.querySelectorAll('.split-diagram svg').length < 4; i++) await wait(100)
+        // Mermaid briefly mounts a measurement SVG before installing the final drawing.
+        for (let i = 0; i < 80 && body.querySelectorAll('.split-diagram:not([aria-busy]) svg').length < 4; i++) await wait(100)
         const diagrams = [...body.querySelectorAll('.split-diagram')]
         check('split preview renders flowchart, sequence, state and Vega diagrams', diagrams.length === 4 && diagrams.every((el) => el.querySelector('svg')), body.innerHTML.slice(0, 700))
         const firstSvg = body.querySelector('.split-diagram svg')

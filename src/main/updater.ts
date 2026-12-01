@@ -1,5 +1,4 @@
 import { app, BrowserWindow } from 'electron'
-import { autoUpdater } from 'electron-updater'
 import packageInfo from '../../package.json'
 import { translate, type LocaleCode } from '../shared/i18n'
 import { getLocale } from './locale'
@@ -43,6 +42,8 @@ let phase: UpdatePhase = 'idle'
 let availableVersion = ''
 let downloadPercent = 0
 let message = ''
+type AutoUpdater = typeof import('electron-updater').autoUpdater
+let updater: AutoUpdater | undefined
 let initialized = false
 let autoCheckEnabled = true
 
@@ -78,23 +79,23 @@ export function humanizeUpdateErrorForTest(raw: string): string {
 }
 
 /** 更新源：默认 GitHub Releases，可用环境变量覆盖。 */
-export function configureUpdaterFeed(): void {
+export function configureUpdaterFeed(): AutoUpdater {
+  // 第一次检查更新时才加载平台更新器，打开文档和读取更新状态无需此依赖。
+  const { autoUpdater } = require('electron-updater') as typeof import('electron-updater')
   // Development may read release metadata, but must never download or install.
   autoUpdater.forceDevUpdateConfig = !app.isPackaged
   autoUpdater.autoDownload = false
   autoUpdater.autoInstallOnAppQuit = app.isPackaged
-  configureFeed()
+  configureFeed(autoUpdater)
   autoUpdater.requestHeaders = {
     'Cache-Control': 'no-cache, no-store, must-revalidate',
     Pragma: 'no-cache'
   }
+  return autoUpdater
 }
 
-/** 供自检直接驱动更新器。 */
-export { autoUpdater }
-
 /** 更新源：默认 GitHub Releases，可用环境变量覆盖。 */
-function configureFeed(): void {
+function configureFeed(autoUpdater: AutoUpdater): void {
   const custom = process.env['INKDOWN_UPDATE_URL']
   if (custom) {
     autoUpdater.setFeedURL({ provider: 'generic', url: custom })
@@ -140,13 +141,22 @@ function setState(
   publish()
 }
 
-/** 初始化状态订阅；开发版允许手动只读检查，打包版还支持自动检查和安装。 */
+/** 发布初始状态，并为打包版安排首次自动检查。 */
 export function initUpdater(): void {
   if (initialized) return
   initialized = true
 
-  configureUpdaterFeed()
+  // Development checks are explicit; do not fetch on every hot-reload/launch.
+  if (app.isPackaged && process.env['INKDOWN_DISABLE_UPDATE'] !== '1') {
+    setTimeout(() => {
+      if (shouldAutoCheck()) void checkForUpdatesManually()
+    }, 3000)
+  }
 
+  publish()
+}
+
+function subscribeToUpdates(autoUpdater: AutoUpdater): void {
   autoUpdater.on('error', (err) => {
     console.error('[updater] 更新出错:', err?.message ?? err)
     if (phase === 'checking') {
@@ -180,15 +190,6 @@ export function initUpdater(): void {
     if (!app.isPackaged) return
     setState('ready', { version: info.version, percent: 100, message: '' })
   })
-
-  // Development checks are explicit; do not fetch on every hot-reload/launch.
-  if (app.isPackaged && process.env['INKDOWN_DISABLE_UPDATE'] !== '1') {
-    setTimeout(() => {
-      if (shouldAutoCheck()) void checkForUpdatesManually()
-    }, 3000)
-  }
-
-  publish()
 }
 
 /**
@@ -219,7 +220,11 @@ export async function checkForUpdatesManually(): Promise<UpdateStatus> {
 
   setState('checking', { version: '', percent: 0, message: '' })
   try {
-    configureUpdaterFeed()
+    const autoUpdater = configureUpdaterFeed()
+    if (!updater) {
+      subscribeToUpdates(autoUpdater)
+      updater = autoUpdater
+    }
     const result = await autoUpdater.checkForUpdates()
     if (!result?.updateInfo) {
       setState('error', { message: t('update.checkFailedDetail') })
@@ -242,10 +247,10 @@ export async function downloadUpdate(): Promise<UpdateStatus> {
     if (phase === 'available') setState('available', { message: t('update.devDownloadOnly') })
     return currentStatus()
   }
-  if (phase !== 'available' || !availableVersion) return currentStatus()
+  if (!updater || phase !== 'available' || !availableVersion) return currentStatus()
   setState('downloading', { percent: 0, message: '' })
   try {
-    await autoUpdater.downloadUpdate()
+    await updater.downloadUpdate()
   } catch (err) {
     console.error('[updater] 下载失败:', err)
     setState('error', {
@@ -257,10 +262,10 @@ export async function downloadUpdate(): Promise<UpdateStatus> {
 
 /** 重启并安装当前已下载的更新。 */
 export function restartToUpdate(): boolean {
-  if (!app.isPackaged || phase !== 'ready') return false
+  if (!updater || !app.isPackaged || phase !== 'ready') return false
   try {
     setState('ready', { message: '' })
-    autoUpdater.quitAndInstall(false, true)
+    updater.quitAndInstall(false, true)
     return !message
   } catch (err) {
     setState('ready', { message: `${t('update.installFailed')}: ${humanizeUpdateError(err)}` })

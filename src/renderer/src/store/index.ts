@@ -47,6 +47,7 @@ export interface Tab {
   /** 光标位置（源码模式行列坐标），切标签时用于恢复 */
   cursor: EditorCursor | null
   scrollTop: number
+  readingMode: boolean
   readingHistory: ReadingPosition[]
 }
 
@@ -79,6 +80,7 @@ export interface OutlineItem {
 export const state = reactive({
   tabs: [] as Tab[],
   activeId: '' as string,
+  deferredSessionFiles: [] as string[],
   sidebarVisible: true,
   sidebarTab: 'files' as 'files' | 'outline',
   outline: [] as OutlineItem[],
@@ -100,7 +102,13 @@ export const state = reactive({
    * 不响应输入；再切回即可继续编辑。与 viewMode 相互独立：
    * viewMode 决定用哪种视图，readingMode 决定当前视图能否编辑。
    */
-  readingMode: false,
+  get readingMode(): boolean {
+    return this.viewMode === 'wysiwyg' && !!this.tabs.find(tab => tab.id === this.activeId)?.readingMode
+  },
+  set readingMode(enabled: boolean) {
+    const tab = this.tabs.find(tab => tab.id === this.activeId)
+    if (tab) tab.readingMode = enabled
+  },
   focusMode: false,
   typewriterMode: false,
   theme: 'light' as 'light' | 'dark' | 'github' | 'newsprint' | 'night',
@@ -147,7 +155,8 @@ export function untitledLabel(): string {
   return translate(currentLocale.value, 'tab.untitled')
 }
 
-export function createTab(partial: Partial<Tab> = {}): Tab {  const tab: Tab = {
+export function createTab(partial: Partial<Tab> = {}): Tab {
+  const tab: Tab = {
     id: nextId(),
     filePath: null,
     title: untitledLabel(),
@@ -157,6 +166,7 @@ export function createTab(partial: Partial<Tab> = {}): Tab {  const tab: Tab = {
     cursor: null,
     scrollTop: 0,
     readingHistory: [],
+    readingMode: false,
     ...partial
   }
   state.tabs.push(tab)
@@ -345,7 +355,7 @@ export function persistSession(): void {
   try {
     const files = state.tabs.map((t) => t.filePath).filter((p): p is string => !!p)
     const active = getActiveTab()?.filePath ?? null
-    localStorage.setItem(SESSION_KEY, JSON.stringify({ files, activeFile: active }))
+    localStorage.setItem(SESSION_KEY, JSON.stringify({ files: [...files, ...state.deferredSessionFiles], activeFile: active }))
   } catch {
     /* ignore */
   }
@@ -357,7 +367,10 @@ export function loadSession(): SessionSnapshot | null {
     if (!raw) return null
     const parsed = JSON.parse(raw) as SessionSnapshot
     if (!Array.isArray(parsed.files)) return null
-    return { files: parsed.files, activeFile: parsed.activeFile ?? null }
+    return {
+      files: parsed.files.filter((file): file is string => typeof file === 'string' && !!file),
+      activeFile: typeof parsed.activeFile === 'string' ? parsed.activeFile : null
+    }
   } catch {
     return null
   }
@@ -371,30 +384,4 @@ export function clearSession(): void {
   }
 }
 
-const RECOVERY_KEY = 'inkdown-recovery-v1'
-export type RecoveryDraft = Pick<Tab, 'filePath' | 'title' | 'content' | 'savedContent'>
-
-export function persistRecovery(): void {
-  try {
-    const drafts = state.tabs.filter(isDirty).map(({ filePath, title, content, savedContent }) => ({ filePath, title, content, savedContent }))
-    if (drafts.length) localStorage.setItem(RECOVERY_KEY, JSON.stringify(drafts))
-    else localStorage.removeItem(RECOVERY_KEY)
-  } catch {
-    // A full/unavailable browser store must not interrupt editing; the last
-    // successfully written recovery snapshot remains available.
-  }
-}
-
-export function loadRecovery(): RecoveryDraft[] {
-  try {
-    const drafts: unknown = JSON.parse(localStorage.getItem(RECOVERY_KEY) ?? '[]')
-    if (!Array.isArray(drafts)) return []
-    return drafts.filter((draft): draft is RecoveryDraft => !!draft &&
-      (draft.filePath === null || typeof draft.filePath === 'string') &&
-      typeof draft.title === 'string' && typeof draft.content === 'string' && typeof draft.savedContent === 'string')
-  } catch { return [] }
-}
-
-export function clearRecovery(): void {
-  try { localStorage.removeItem(RECOVERY_KEY) } catch { /* Storage unavailable. */ }
-}
+export const legacyRecoveryKey = 'inkdown-recovery-v1'

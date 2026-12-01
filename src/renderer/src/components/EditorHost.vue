@@ -7,17 +7,20 @@ import { exportHtml, exportPdf, exportDocxFile, buildHtmlForCheck, renderPreview
 import { useI18n } from '../composables/useI18n'
 import BlockOrb from './BlockOrb.vue'
 import { TextHistory, editSource, replaceRange, textMatches, replaceTextMatch, lineOffsets, offsetIndex, type TextSnapshot } from '../editor/sourceEditing'
+import { lexBlock } from '@muyajs/core/utils/marked/lexBlock'
 import { patchPreview, previewBlockOffsets } from '../editor/previewBlocks'
 import { PreviewDiagrams, preparePreviewDiagrams } from '../editor/previewDiagrams'
 import { DeferredDiagrams } from '../editor/deferredDiagrams'
-import { ReadingDocument, readingLinkTarget, readingRenderMarkdown, type ReadingPosition } from '../editor/reading'
+import { ReadingDocument, readingHeadingElements, readingLinkTarget, readingRenderMarkdown, type ReadingPosition } from '../editor/reading'
 import { buildSearchResults } from '../editor/searchResults'
+import { getBlock } from '@muyajs/core/utils/dom'
 import { resolveExportImageSrc } from '@muyajs/core/utils/fileUrl'
 
 // 供主进程端到端自检调用
 ;(window as unknown as Record<string, unknown>).__inkdownExport = { buildHtmlForCheck }
 import { getActiveTab, isDirty, state, settings, type Tab } from '../store'
-import { baseName } from '../composables/useFile'
+import { baseName, pathKey } from '../composables/useFile'
+import { ReadingPlaces, type ReadingBookmark } from '../editor/readingPosition'
 
 const editorScrollRef = ref<HTMLElement | null>(null)
 /** 编辑器根节点，用于判断右键是否发生在编辑区内。 */
@@ -53,6 +56,26 @@ function applySourceEdit(snapshot: TextSnapshot): void {
   })
 }
 const { t, locale } = useI18n()
+const codeCopyFeedback = ref('')
+let codeCopyTimer: number | undefined
+
+async function copyReadingCode(button: HTMLElement): Promise<void> {
+  const block = getBlock(button.parentElement)
+  const content = block && 'firstContentInDescendant' in block ? block.firstContentInDescendant() : null
+  if (!content) return
+  let feedback = 'reading.codeCopied'
+  try {
+    if (!await window.inkdown.writeClipboardText(content.text)) feedback = 'reading.copyCodeFailed'
+  } catch {
+    feedback = 'reading.copyCodeFailed'
+  }
+  if (!button.isConnected || !isReading.value) return
+  window.clearTimeout(codeCopyTimer)
+  codeCopyFeedback.value = feedback
+  codeCopyTimer = window.setTimeout(() => { codeCopyFeedback.value = '' }, 1600)
+}
+
+watch(locale, () => currentSession?.reading?.refreshCopyCodeLabels())
 let muya: Muya | null = null
 let suppress = false
 /** 源码模式的等宽字体回退栈（通过 CSS 变量传给样式，避免 v-bind 依赖构建插件） */
@@ -117,8 +140,6 @@ function destroySession(session: EditorSession): void {
 }
 
 function sessionEvents(session: EditorSession, active: boolean): void {
-  // This Muya tree is display-only; source and split editing use the textarea.
-  active = false
   if (session.suspended === !active) return
   session.suspended = !active
   for (const { target, event, listener, capture } of session.instance.eventCenter.events) {
@@ -223,6 +244,7 @@ function scheduleColumnLayout(): void {
 }
 
 function onColumnScroll(): void {
+  if (readingVisit && placeTimer === undefined) placeTimer = window.setTimeout(saveReadingPlace, 4000)
   if (columnsActive.value) queueColumnFrame()
 }
 
@@ -287,6 +309,61 @@ const activeTab = computed(() => getActiveTab())
 const isReading = computed(() => state.viewMode === 'wysiwyg' && state.readingMode)
 /** 所见即所得视图（可编辑或阅读，取决于 readingMode）。 */
 const isWysiwyg = computed(() => state.viewMode === 'wysiwyg')
+
+interface ReadingVisit {
+  id: string
+  path: string
+  offer: ReadingBookmark | null
+  moved: boolean
+}
+const readingPlaces = new ReadingPlaces(() => window.localStorage)
+const tabVisits = new WeakMap<Tab, ReadingVisit>()
+const resumeOffer = ref<ReadingBookmark | null>(null)
+let readingVisit: ReadingVisit | null = null
+let placeTimer: number | undefined
+
+function saveReadingPlace(): void {
+  window.clearTimeout(placeTimer)
+  placeTimer = undefined
+  const visit = readingVisit
+  const session = currentSession
+  const scroller = editorScrollRef.value
+  if (!visit || !session?.reading || visit.id !== session.id || !scroller) return
+  // A synchronous tab/mode watcher runs before Vue changes the outgoing DOM.
+  const pages = scroller.classList.contains('is-columns') && columnStride.value > 0
+    ? { step: columnStride.value, last: columnsLastStart.value } : null
+  const place = session.reading.captureBookmark(pages)
+  // Simply opening a file at its start must preserve the previous visit's offer.
+  if (place || visit.moved) readingPlaces.save(visit.path, place)
+  visit.moved = !!place
+}
+
+watch([activeTab, () => activeTab.value?.filePath, isReading], ([tab, path, reading]) => {
+  saveReadingPlace()
+  readingVisit = null
+  if (reading && tab && path) {
+    const key = pathKey(path)
+    let visit = tabVisits.get(tab)
+    if (!visit || visit.path !== key) {
+      visit = { id: tab.id, path: key, offer: readingPlaces.get(key), moved: false }
+      tabVisits.set(tab, visit)
+    }
+    visit.moved = false
+    readingVisit = visit
+  }
+  resumeOffer.value = readingVisit?.offer ?? null
+}, { immediate: true, flush: 'sync' })
+
+function continueReading(): void {
+  const visit = readingVisit
+  if (!visit?.offer || !currentSession?.reading || currentSession.id !== visit.id) return
+  if (columnsActive.value && columnLayoutDirty) updateColumnPages()
+  if (currentSession.reading.resumeBookmark(visit.offer)) {
+    visit.moved = true
+    visit.offer = null
+    resumeOffer.value = null
+  }
+}
 const isSource = computed(() => state.viewMode === 'source')
 /** 源码预览：左侧源码编辑，右侧静态预览。 */
 const isSplit = computed(() => state.viewMode === 'split')
@@ -588,6 +665,24 @@ function applyViewState(tab: Tab): void {
 }
 
 function refreshOutline(): void {
+  if (isSource.value || isSplit.value) {
+    if (state.sidebarTab !== 'outline' || !state.sidebarVisible) return
+    const source = state.sourceContent
+    const lines = sourceLineStarts.value
+    const headings = []
+    let cursor = 0
+    for (const token of lexBlock(source, settings)) {
+      const start = source.indexOf(token.raw, cursor)
+      if (start < 0) continue
+      cursor = start + token.raw.length
+      if (token.type !== 'heading') continue
+      const line = offsetIndex(lines, start)
+      headings.push({ level: token.depth, text: token.text, html: '', githubSlug: generateGithubSlug(token.text), line, slug: 'source-' + line })
+    }
+    state.outline = headings
+    updateOutlineActive()
+    return
+  }
   if (!muya) return
   // muya 的 getTOC 返回 { content, contentHtml, lvl, slug, githubSlug }，
   // 这里统一映射成界面使用的字段名
@@ -650,50 +745,51 @@ function headingLineNumbers(markdown: string): number[] {
  * 找不到可靠依据时置 -1（不高亮），而不是猜一个，避免误导。
  */
 function updateOutlineActive(): void {
+  if (isReading.value) return
   const list = state.outline
   if (!list.length) {
     state.outlineActiveIndex = -1
     return
   }
 
-  if (isSource.value) {
-    const ta = sourceRef.value
-    if (!ta) return
-    const lines = list.map((it) => it.line)
-    if (lines.some((l) => l == null)) {
-      state.outlineActiveIndex = -1
-      return
+  if (isSource.value || isSplit.value) {
+    const scroller = sourceRef.value?.closest('.source-scroll')
+    if (!scroller) return
+    const maxScroll = scroller.scrollHeight - scroller.clientHeight
+    const ratio = maxScroll > 0 ? scroller.scrollTop / maxScroll : 0
+    const currentLine = Math.round(ratio * Math.max(0, sourceLines.value - 1))
+    let lo = 0, hi = list.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if ((list[mid].line ?? Infinity) <= currentLine) lo = mid + 1
+      else hi = mid
     }
-    const total = (ta.value || '').split(/\r?\n/).length
-    const maxScroll = ta.scrollHeight - ta.clientHeight
-    const ratio = maxScroll <= 0 ? 0 : ta.scrollTop / maxScroll
-    const currentLine = Math.round(ratio * Math.max(0, total - 1))
-    let idx = 0
-    for (let i = 0; i < lines.length; i++) {
-      if ((lines[i] as number) <= currentLine) idx = i
-      else break
-    }
-    state.outlineActiveIndex = idx
+    state.outlineActiveIndex = Math.max(0, lo - 1)
     return
   }
 
   const scroller = getScroller()
   if (!scroller) return
   const scrollerTop = scroller.getBoundingClientRect().top
-  const headings = [...scroller.querySelectorAll('h1,h2,h3,h4,h5,h6')]
+  const headings = readingHeadingElements(scroller)
   if (!headings.length) {
     state.outlineActiveIndex = -1
     return
   }
   // DOM 里的标题顺序与大纲一致（都是文档序）。
   // 取「已经滚过视口顶部」的最后一个标题作为当前章节。
-  let idx = 0
-  for (let i = 0; i < headings.length; i++) {
-    if (headings[i].getBoundingClientRect().top <= scrollerTop + 8) idx = i
-    else break
+  let lo = 0, hi = headings.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (headings[mid].getBoundingClientRect().top <= scrollerTop + 8) lo = mid + 1
+    else hi = mid
   }
-  state.outlineActiveIndex = Math.min(idx, list.length - 1)
+  state.outlineActiveIndex = Math.min(Math.max(0, lo - 1), list.length - 1)
 }
+
+watch(() => state.sidebarVisible && state.sidebarTab === 'outline', visible => {
+  if (visible) nextTick(refreshOutline)
+})
 
 /** 滚动事件的 rAF 节流句柄。 */
 let outlineActiveFrame: number | null = null
@@ -715,7 +811,9 @@ function scheduleOutlineActive(): void {
 function onAnyScroll(e: Event): void {
   const el = e.target as HTMLElement | null
   if (!el || !el.classList) return
-  if (el.classList.contains('editor-scroll') || el.classList.contains('source-editor')) {
+  // ReadingDocument already tracks the active chapter using cached geometry.
+  if (isReading.value || !state.sidebarVisible || state.sidebarTab !== 'outline') return
+  if (el.classList.contains('editor-scroll') || el.classList.contains('source-editor') || el.classList.contains('source-scroll')) {
     scheduleOutlineActive()
   }
 }
@@ -727,8 +825,7 @@ function scheduleCountsAndOutline(markdown: string): void {
   countsTimer = window.setTimeout(() => {
     countsTimer = null
     updateCounts(pendingCountsMarkdown)
-    // 分栏/源码模式下大纲不随输入更新（与原先的调用条件保持一致）
-    if (!isSource.value && !isSplit.value) refreshOutline()
+    refreshOutline()
   }, 200)
 }
 
@@ -811,6 +908,8 @@ function createEditorSession(tab: Tab | undefined): EditorSession | null {
     pages: () => columnsActive.value && columnStride.value > 0 ? { step: columnStride.value, last: columnsLastStart.value } : null,
     history,
     changed: (heading, canBack) => { if (currentSession === session && isReading.value) { state.readingHeadingIndex = heading; state.readingCanGoBack = canBack } },
+    copyCode: copyReadingCode,
+    copyCodeLabel: () => t('reading.copyCode'),
     shortcut: dispatchReadingShortcut,
     external: href => { void openReadingLink(session, href) },
     restore: position => restoreReadingPosition(session, position)
@@ -863,9 +962,8 @@ function createEditorSession(tab: Tab | undefined): EditorSession | null {
 }
 
 function mountEditor(): void {
-  currentSession = createEditorSession(activeTab.value)
-  muya = currentSession?.instance ?? null
-  currentSession?.reading?.activate()
+  // Startup file/session selection will mount the real tree on activation.
+  if (activeTab.value && state.viewMode === 'wysiwyg') activateEditor(activeTab.value)
   ;(window as unknown as Record<string, unknown>).__inkdownMuya = muya
   updateCounts(activeTab.value?.content ?? '')
   refreshOutline()
@@ -899,10 +997,6 @@ function activateEditor(tab: Tab): void {
   if (!editorScrollRef.value) return
   if (cursorTimer != null) window.clearTimeout(cursorTimer)
   cursorTimer = null
-  if (currentSession?.id === '' && !editorSessions.size) {
-    currentSession.id = tab.id
-    editorSessions.set(tab.id, currentSession)
-  }
   let next = editorSessions.get(tab.id)
   if (next !== currentSession) {
     // 切走之前把待处理的字数/大纲刷新落定。
@@ -916,14 +1010,12 @@ function activateEditor(tab: Tab): void {
     next ??= createEditorSession(tab) ?? undefined
     if (!next) return
     editorScrollRef.value.appendChild(next.instance.domNode)
-    sessionEvents(next, true)
     currentSession = next
     muya = next.instance
     ;(window as unknown as Record<string, unknown>).__inkdownMuya = muya
   }
   if (!next) return
   if (!next.instance.domNode.isConnected) editorScrollRef.value.appendChild(next.instance.domNode)
-  sessionEvents(next, true)
   next.instance.setFocusMode(false)
   state.readingHeadingIndex = -1
   state.readingCanGoBack = !!tab.readingHistory?.length
@@ -944,6 +1036,14 @@ function activateEditor(tab: Tab): void {
     next.markdown = next.instance.getMarkdown()
     sessionSettings.set(next.instance, settingsGeneration)
   }
+  syncEditorAccess(next)
+}
+
+function syncEditorAccess(session: EditorSession): void {
+  const reading = isReading.value
+  sessionEvents(session, !reading && state.viewMode === 'wysiwyg')
+  session.reading?.syncReadOnly(reading)
+  if (reading) session.instance.hideAllFloatTools()
 }
 
 /** 把某个标签的内容载入编辑器。 */
@@ -1025,6 +1125,7 @@ watch(
       if (history && history.current.text !== tab.content) sourceHistories.delete(tab.id)
       sourceHistory()
       nextTick(() => {
+        refreshOutline()
         if (mode === 'split') {
           refreshPreview()
           updateSourceLine()
@@ -1037,6 +1138,7 @@ watch(
 
     // 回到所见即所得：让 muya 渲染最新内容
     nextTick(() => {
+      if (activeTab.value?.id !== tab.id || state.viewMode !== 'wysiwyg') return
       loadTab(tab)
       currentSession?.reading?.activate()
       focus()
@@ -1053,7 +1155,7 @@ watch(
     if (!tab) return
     sourceHistory()?.record({ ...sourceSnapshot(), text: val })
     tab.content = val
-    updateCounts(val)
+    scheduleCountsAndOutline(val)
     updateSourceLine()
     nextTick(resizeSourceEditor)
     if (isSplit.value) schedulePreviewRefresh()
@@ -1770,7 +1872,6 @@ function scrollSourceToOffset(offset: number): void {
 }
 
 function onFind(e: Event): void {
-  if (!muya) return
   const d = (e as CustomEvent).detail as {
     action: 'search' | 'next' | 'previous' | 'replace' | 'replaceAll' | 'goto'
     targetIndex?: number
@@ -1802,6 +1903,7 @@ function onFind(e: Event): void {
     findInSource(d)
     return
   }
+  if (!muya) return
   switch (d.action) {
     case 'search':
       searchResult = muya.search(d.keyword, opts)
@@ -2131,7 +2233,7 @@ async function openDroppedFiles(files: File[]): Promise<number> {
  */
 function onGotoLine(e: Event): void {
   const d = (e as CustomEvent).detail as { filePath?: string; line?: number }
-  if (!muya || !d?.line) return
+  if (!d?.line) return
   if (d.filePath && activeTab.value?.filePath !== d.filePath) return
   if (isSource.value || isSplit.value) {
     const lines = state.sourceContent.split('\n')
@@ -2205,24 +2307,13 @@ watch(isReading, reading => {
   // 关键：同步每个会话的只读状态。
   // 进入阅读 → 锁 contenteditable；退出阅读 → 还原，
   // 否则切回编辑后仍然打不了字。
-  for (const session of editorSessions.values()) session.reading?.syncReadOnly(reading)
-  if (reading) currentSession?.reading?.activate()
-}, { immediate: true })
-
-/**
- * 离开所见即所得视图时自动退出阅读态。
- *
- * 源码 / 源码预览本身就是编辑视图，若保留 readingMode，
- * 切回来会莫名其妙仍是只读。这里统一复位，避免状态混淆。
- */
-watch(
-  () => state.viewMode,
-  (mode) => {
-    if (mode !== 'wysiwyg' && state.readingMode) state.readingMode = false
-  }
-)
+  if (!currentSession || currentSession.id !== state.activeId) return
+  syncEditorAccess(currentSession)
+  if (reading) currentSession.reading?.activate()
+}, { immediate: true, flush: 'sync' })
 
 onMounted(() => {
+  window.addEventListener('beforeunload', saveReadingPlace)
   window.addEventListener('inkdown:reading-heading', onReadingHeading)
   registerGlobalCommands()
   columnContentObserver = new MutationObserver(records => {
@@ -2292,6 +2383,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.clearTimeout(codeCopyTimer)
+  saveReadingPlace()
+  window.removeEventListener('beforeunload', saveReadingPlace)
   document.body.classList.remove('is-reading-mode')
   document.removeEventListener('scroll', onAnyScroll, true)
   // 卸载时务必摘掉右键菜单的 window 监听，否则它们会挂到文档生命周期之外
@@ -2337,7 +2431,7 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
 
 <template>
   <div
-    ref="hostRef"
+    ref="hostRef" id="document-panel" role="tabpanel" :aria-labelledby="activeTab ? 'tab-button-' + activeTab.id : undefined"
     class="editor-host"
     :class="{ 'is-split': isSplit, 'is-paged': columnsActive }"
     :style="{
@@ -2358,23 +2452,27 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
         源码       —— 只显示源码编辑器
       源码预览与源码共用同一个 textarea，避免两份内容源不同步。
     -->
+    <div v-if="isReading" class="reading-copy-feedback" role="status" aria-atomic="true"><span v-if="codeCopyFeedback">{{ t(codeCopyFeedback) }}</span></div>
     <div v-if="columnsActive" class="columns-sheets" aria-hidden="true">
       <span class="columns-sheet" />
       <span v-if="columnsPages > 1" class="columns-sheet" />
     </div>
-    <div ref="editorScrollRef" v-show="!isSource && !isSplit" class="editor-scroll reading-scroll"
-      :class="{ 'is-columns': columnsActive }" @scroll.passive="onColumnScroll" @load.capture="scheduleColumnLayout">
+    <div ref="editorScrollRef" v-show="!isSource && !isSplit" class="editor-scroll"
+      :class="{ 'reading-scroll': isReading, 'is-columns': columnsActive }" @scroll.passive="onColumnScroll" @load.capture="scheduleColumnLayout">
       <template v-if="columnsActive">
         <span class="columns-end" :style="{ left: `${columnsEnd}px` }" aria-hidden="true" />
         <span v-for="page in columnsLastStart" :key="page" class="columns-snap"
           :style="{ left: `${44 + (page - 1) * columnStride}px` }" aria-hidden="true" />
       </template>
     </div>
-    <nav v-if="columnsActive" class="columns-pager" :aria-label="t('view.continuousColumns')">
+    <nav v-if="columnsActive || resumeOffer" class="columns-pager" :aria-label="t('reading.navigation')">
+      <button v-if="resumeOffer" class="reading-resume" @click="continueReading">{{ t('reading.resume') }}</button>
+      <template v-if="columnsActive">
       <span class="columns-flow">{{ t('view.continuousColumns') }}</span>
       <button :disabled="columnsPage <= 1" :aria-label="t('view.previousSpread')" @click="turnColumns(-1)">‹</button>
       <span>{{ t('view.columnPage', { range: columnsRange, pages: columnsPages }) }}</span>
       <button :disabled="columnsPage >= columnsLastStart" :aria-label="t('view.nextSpread')" @click="turnColumns(1)">›</button>
+      </template>
     </nav>
     <!-- 源码预览：左侧编辑源码，右侧渲染当前 Markdown -->
     <div
@@ -2875,9 +2973,18 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
 .columns-pager button:hover { background: var(--ty-hover); }
 .columns-pager button:disabled { opacity: .3; cursor: default; }
 .columns-flow { margin-right: 4px; }
+.columns-pager .reading-resume { padding: 3px 8px; font-size: 13px; }
 .reading-scroll :deep(.mu-hide.mu-remove) { display: none !important; }
 .reading-scroll :deep(.mu-container), .reading-scroll :deep(.mu-content) { cursor: text; user-select: text; }
-.reading-scroll :deep(.mu-copy-header-link), .reading-scroll :deep(.mu-fold-toggle), .reading-scroll :deep(.mu-code-copy), .reading-scroll :deep(.mu-language-input) { display: none !important; }
+.reading-scroll :deep(.mu-copy-header-link), .reading-scroll :deep(.mu-fold-toggle), .reading-scroll :deep(.mu-code-copy:not([data-reading-copy-title])), .reading-scroll :deep(.mu-language-input) { display: none !important; }
+.reading-scroll :deep(.mu-code-copy[data-reading-copy-title]) {
+  display: grid; place-items: center; width: 26px; height: 26px; cursor: pointer; user-select: none;
+  background: var(--ty-bg); border: 1px solid var(--ty-border); opacity: .75;
+}
+.reading-scroll :deep(.mu-code-copy[data-reading-copy-title] i.icon) { position: relative; top: auto; left: auto; }
+.reading-scroll :deep(.mu-code-copy[data-reading-copy-title]:focus-visible) { outline: 2px solid var(--ty-accent); outline-offset: 1px; opacity: 1; }
+.reading-copy-feedback { position: absolute; z-index: 3; inset: auto 12px 12px auto; pointer-events: none; }
+.reading-copy-feedback span { display: block; padding: 4px 9px; border: 1px solid var(--ty-border); border-radius: 4px; background: var(--ty-bg); color: var(--ty-text); font-size: 12px; }
 .reading-scroll :deep(.muya-container:focus) { outline: none; }
 </style>
 <style>

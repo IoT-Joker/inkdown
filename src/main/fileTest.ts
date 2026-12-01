@@ -394,6 +394,11 @@ export async function runSessionRestoreTest(win: BrowserWindow, workDir: string)
     console.error('[sessiontest] FAIL: 未恢复上次的活动标签:', JSON.stringify(restored))
     return false
   }
+  const locked = await win.webContents.executeJavaScript(`
+    window.__inkdownApp.readingMode() && window.__inkdownMuya.domNode.contentEditable === 'false'
+      && !window.__inkdownMuya.domNode.querySelector('[contenteditable="true"]')
+  `)
+  if (!locked) { console.error('[sessiontest] FAIL: 恢复的阅读标签可编辑'); return false }
   console.log(`[sessiontest] PASS: 重启后恢复 ${got.length} 个标签，活动标签正确`)
   return true
 }
