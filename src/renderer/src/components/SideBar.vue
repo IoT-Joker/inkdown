@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { state } from '../store'
-import { executeCommand } from '../composables/useCommands'
+import { getActiveTab, state } from '../store'
+import { displayShortcutFor, executeCommand } from '../composables/useCommands'
 import { useI18n } from '../composables/useI18n'
 import FileTreeNode from './FileTreeNode.vue'
 
 const { t } = useI18n()
+const activeTab = computed(getActiveTab)
 const filter = ref('')
 const headingQuery = ref('')
 const candidate = ref(0)
@@ -144,10 +145,11 @@ watch(headingQuery, () => { candidate.value = 0 })
 
 function onSearchKey(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return
-  if (event.key === 'ArrowLeft' && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && state.readingMode && state.readingCanGoBack) {
+  const canNavigate = event.key === 'ArrowLeft' && state.readingCanGoBack || event.key === 'ArrowRight' && state.readingCanGoForward
+  if (canNavigate && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && state.readingMode) {
     event.preventDefault()
     event.stopPropagation()
-    void executeCommand('reading:back')
+    void executeCommand(event.key === 'ArrowLeft' ? 'reading:back' : 'reading:forward')
     return
   }
   if (!searching.value) return
@@ -219,14 +221,13 @@ function expandAll(): void {
     </div>
 
     <div v-show="state.sidebarTab === 'files'" class="sidebar-body">
-      <div class="sidebar-actions">
+      <div v-if="state.workspace" class="sidebar-actions">
         <button class="mini-btn" :title="t('sidebar.openFolder')" @click="executeCommand('file:openFolder')">
           {{ t('sidebar.openFolder') }}
         </button>
         <button
           class="mini-btn"
           :title="t('sidebar.refresh')"
-          :disabled="!state.workspace"
           @click="$emit('refresh')"
         >
           {{ t('sidebar.refresh') }}
@@ -244,7 +245,21 @@ function expandAll(): void {
             @refresh="$emit('refresh')"
           />
         </template>
-        <p v-else class="sidebar-empty">{{ t('sidebar.noFolder') }}</p>
+        <section v-else class="file-start">
+          <template v-if="activeTab?.filePath">
+            <p class="file-caption">{{ t('sidebar.currentFile') }}</p>
+            <strong class="file-title" :title="activeTab.filePath">{{ activeTab.title }}</strong>
+          </template>
+          <p v-else class="file-caption">{{ t('sidebar.noFolder') }}</p>
+          <div class="file-start-actions">
+            <button type="button" @click="executeCommand('file:open')">
+              {{ t('menu.file.open') }} <kbd>{{ displayShortcutFor('file:open') }}</kbd>
+            </button>
+            <button type="button" @click="executeCommand('file:openFolder')">
+              {{ t('menu.file.openFolder') }} <kbd>{{ displayShortcutFor('file:openFolder') }}</kbd>
+            </button>
+          </div>
+        </section>
       </div>
     </div>
 
@@ -308,7 +323,7 @@ function expandAll(): void {
 .sidebar {
   display: flex;
   flex-direction: column;
-  width: 250px;
+  width: clamp(176px, 25vw, 250px);
   flex: none;
   border-right: 1px solid var(--ty-border);
   background: var(--ty-sidebar-bg);
@@ -392,6 +407,41 @@ function expandAll(): void {
   overflow: auto;
   padding-bottom: 12px;
 }
+.file-start { padding: 20px 12px; }
+.file-caption { margin: 0; color: var(--ty-muted); font-size: 12px; }
+.file-title {
+  display: block;
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ty-text);
+  font-size: 14px;
+  font-weight: 600;
+}
+.file-start-actions { display: grid; gap: 5px; margin-top: 12px; }
+.file-start-actions button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 9px;
+  border: 1px solid var(--ty-border);
+  border-radius: 5px;
+  background: var(--ty-bg);
+  color: var(--ty-text);
+  font: inherit;
+  font-size: 12px;
+  text-align: start;
+  cursor: pointer;
+}
+.file-start-actions kbd { color: var(--ty-muted); font: inherit; font-size: 11px; }
+@media (max-width: 840px) {
+  .file-start-actions kbd { display: none; }
+}
+.file-start-actions button:hover { background: var(--ty-hover); }
+.file-start-actions button:focus-visible { outline: 2px solid var(--ty-accent); outline-offset: 1px; }
 .workspace-name {
   padding: 6px 10px;
   font-size: 11px;

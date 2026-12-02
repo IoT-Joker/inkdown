@@ -140,6 +140,7 @@ export async function buildHtmlForCheck(): Promise<string> {
 export function renderPreviewHtml(markdown: string): string {
   try {
     return renderToStaticHTML(markdown, {
+      localPreviewLinks: true,
       footnote: settings.footnote,
       superSubScript: settings.superSubScript,
       frontMatter: settings.frontMatter,

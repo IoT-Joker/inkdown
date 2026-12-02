@@ -102,10 +102,10 @@ export default function referenceLink(
         const secondBacklashStart = end - MARKER.length - backlash.second.length;
 
         return [
-            h(`span.${className}`, startMarker),
+            h(`span.mu-link-marker.${className}`, startMarker),
             h(anchorSelector, data, content),
-            h(`span.${className}`, middleMarker),
-            h(`span.${labelClass}`, labelContent),
+            h(`span.mu-link-marker.${className}`, middleMarker),
+            h(`span.mu-link-marker.${labelClass}`, labelContent),
             ...this.backlashInToken(
                 h,
                 backlash.second,
@@ -113,14 +113,14 @@ export default function referenceLink(
                 secondBacklashStart,
                 token,
             ),
-            h(`span.${className}`, lastMarker),
+            h(`span.mu-link-marker.${className}`, lastMarker),
         ];
     }
     else {
         return [
-            h(`span.${className}`, startMarker),
+            h(`span.mu-link-marker.${className}`, startMarker),
             h(anchorSelector, data, content),
-            h(`span.${className}`, endMarker),
+            h(`span.mu-link-marker.${className}`, endMarker),
         ];
     }
 }

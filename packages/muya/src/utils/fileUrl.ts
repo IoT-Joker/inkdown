@@ -55,6 +55,13 @@ export function encodeDirnameForUrl(dirname: string): string {
         .replace(/#/g, '%23');
 }
 
+/** Marked may percent-encode backslashes in an absolute Windows link. */
+export function normalizeDriveLink(href: string): string {
+    return /^[a-z]:(?:\/|\\|%5c)/i.test(href)
+        ? localPathToFileUrl(href.replace(/%5c/gi, '/'))
+        : href;
+}
+
 export function localPathToFileUrl(src: string): string {
     const normalized = src.replace(/\\/g, '/');
 

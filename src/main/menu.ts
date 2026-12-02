@@ -92,6 +92,11 @@ export function buildAppMenu(): void {
           shortcutFor('CmdOrCtrl+W', 'file:closeTab'),
           'file:closeTab'
         ),
+        withAccelerator(
+          t('menu.file.reopenClosed'),
+          shortcutFor('Ctrl+Shift+T', 'file:reopenClosed'),
+          'file:reopenClosed'
+        ),
         { type: 'separator' },
         { label: t('menu.file.exportHtml'), click: cmd('file:exportHtml') },
         { label: t('menu.file.exportPdf'), click: cmd('file:exportPdf') },

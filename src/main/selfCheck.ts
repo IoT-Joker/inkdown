@@ -1791,13 +1791,19 @@ export async function runSelfCheck(win: BrowserWindow): Promise<boolean> {
   }
   if (
     i18nCheck.zh.sidebarFiles !== '文件' ||
-    // 状态栏视图按钮在可编辑时显示「所见即所得」（进入阅读态才显示「阅读模式」）
-    !/所见即所得/.test(i18nCheck.zh.statusbar)
+    // 状态栏的视图切换现在是四个按钮：只读 / 编辑 / 源码预览 / 源码。
+    // 这里校验前两个（阅读态与编辑态的入口）都在。
+    !/只读/.test(i18nCheck.zh.statusbar) ||
+    !/编辑/.test(i18nCheck.zh.statusbar)
   ) {
     console.error('[selfcheck] FAIL: 中文界面文案异常:', JSON.stringify(i18nCheck.zh))
     return false
   }
-  if (i18nCheck.en.sidebarFiles !== 'Files' || !/WYSIWYG/.test(i18nCheck.en.statusbar)) {
+  if (
+    i18nCheck.en.sidebarFiles !== 'Files' ||
+    !/Read only/i.test(i18nCheck.en.statusbar) ||
+    !/Edit/.test(i18nCheck.en.statusbar)
+  ) {
     console.error('[selfcheck] FAIL: 英文界面文案异常:', JSON.stringify(i18nCheck.en))
     return false
   }

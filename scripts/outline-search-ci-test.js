@@ -24,11 +24,17 @@ test('无子标题的节点不显示折叠箭头', () => {
     /outlineHasChildren|hasChildren|childCount/.test(src),
     '应判断节点是否有子标题，避免给叶子节点画箭头'
   )
-  // 模板里必须按这个判定来条件渲染折叠按钮
-  assert.ok(
-    /v-if="outlineHasChildren\[index\]"/.test(src),
-    '折叠按钮应以「有子标题」为条件渲染'
-  )
+  const toggle = src.match(/<button\b[^>]*\bclass="outline-toggle"[^>]*>/)?.[0]
+  const condition = toggle?.match(/\bv-if="([^"]+)"/)?.[1]
+  assert.ok(condition, '折叠按钮应按当前大纲状态显示')
+  const { runInNewContext } = require('node:vm')
+  for (const searching of [false, true]) {
+    for (const index of [0, 1]) {
+      const outlineHasChildren = [false, true]
+      const visible = runInNewContext(condition, { searching, outlineHasChildren, index })
+      assert.strictEqual(visible, !searching && outlineHasChildren[index])
+    }
+  }
 })
 
 test('折叠状态在切换文档后不会串到别的文档', () => {

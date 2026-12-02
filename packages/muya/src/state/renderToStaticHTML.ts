@@ -24,6 +24,8 @@ export interface IRenderToStaticHTMLOptions {
      * @default true
      */
     sanitize?: boolean;
+    /** Preserve drive-letter links for the desktop split preview. */
+    localPreviewLinks?: boolean;
 }
 
 /**
@@ -79,5 +81,5 @@ export function renderToStaticHTML(
     if (options.sanitize === false)
         return html;
 
-    return sanitizeExportHtml(html);
+    return sanitizeExportHtml(html, options.localPreviewLinks);
 }

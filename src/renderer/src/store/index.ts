@@ -49,6 +49,7 @@ export interface Tab {
   scrollTop: number
   readingMode: boolean
   readingHistory: ReadingPosition[]
+  readingFuture: ReadingPosition[]
 }
 
 let tabSeq = 0
@@ -91,7 +92,12 @@ export const state = reactive({
    */
   outlineActiveIndex: -1,
   readingHeadingIndex: -1,
-  readingCanGoBack: false,
+  get readingCanGoBack(): boolean {
+    return !!this.tabs.find(tab => tab.id === this.activeId)?.readingHistory.length
+  },
+  get readingCanGoForward(): boolean {
+    return !!this.tabs.find(tab => tab.id === this.activeId)?.readingFuture?.length
+  },
   workspace: null as { path: string; name: string; children: any[] } | null,
   viewMode: 'wysiwyg' as ViewMode,
   wysiwygColumns: false,
@@ -166,6 +172,7 @@ export function createTab(partial: Partial<Tab> = {}): Tab {
     cursor: null,
     scrollTop: 0,
     readingHistory: [],
+    readingFuture: [],
     readingMode: false,
     ...partial
   }
@@ -174,9 +181,35 @@ export function createTab(partial: Partial<Tab> = {}): Tab {
   return tab
 }
 
+export interface ClosedTabView {
+  mode: ViewMode
+  columns: boolean
+  position?: ReadingPosition
+  cursor?: Pick<import('@muyajs/core').IPublicCursorInput, 'anchorPath' | 'anchor' | 'focusPath' | 'focus'> | null
+  selection?: { start: number; end: number; direction: 'forward' | 'backward' | 'none' }
+}
+
+// EditorHost owns the live viewport. Closed entries keep only paths and coordinates.
+export const closedTabEditor: {
+  capture?(tab: Tab): ClosedTabView | undefined
+  restore?(tab: Tab, view: ClosedTabView): Promise<void>
+} = {}
+export const closedTabs: { path: string; index: number; reading: boolean; view: ClosedTabView }[] = []
+
 export function closeTab(id: string): void {
   const index = state.tabs.findIndex((t) => t.id === id)
   if (index === -1) return
+  const tab = state.tabs[index]
+  if (tab.filePath) {
+    const key = pathKey(tab.filePath)
+    const previous = closedTabs.findIndex(entry => pathKey(entry.path) === key)
+    if (previous !== -1) closedTabs.splice(previous, 1)
+    closedTabs.push({
+      path: tab.filePath, index, reading: tab.readingMode,
+      view: closedTabEditor.capture?.(tab) ?? { mode: state.viewMode, columns: state.wysiwygColumns }
+    })
+    if (closedTabs.length > 20) closedTabs.shift()
+  }
   state.tabs.splice(index, 1)
   if (state.activeId === id) {
     const next = state.tabs[index] ?? state.tabs[index - 1]
@@ -190,20 +223,18 @@ export function isDirty(tab: Tab | undefined): boolean {
 
 /**
  * 把标签 fromId 移动到 toId 之前或之后（拖拽排序）。
- * 移动后保持 fromId 仍为活动标签，避免拖拽导致焦点跳走。
+ * 只调整顺序，保持用户当前编辑的文档。
  */
 export function moveTab(fromId: string, toId: string, before: boolean): void {
   const from = state.tabs.findIndex((t) => t.id === fromId)
   const to = state.tabs.findIndex((t) => t.id === toId)
   if (from === -1 || to === -1 || from === to) return
 
-  const [moved] = state.tabs.splice(from, 1)
-  // 移除后目标下标可能前移一位
-  let insertAt = state.tabs.findIndex((t) => t.id === toId)
-  if (!before) insertAt += 1
-  state.tabs.splice(insertAt, 0, moved)
-  // 拖拽不改变当前编辑的文档
-  state.activeId = fromId
+  const ordered = state.tabs.slice()
+  const [moved] = ordered.splice(from, 1)
+  const target = to - (from < to ? 1 : 0)
+  ordered.splice(before ? target : target + 1, 0, moved)
+  state.tabs = ordered
 }
 
 /**
@@ -310,10 +341,27 @@ export function persistView(): void {
 /** 最近打开的文件列表，用于「文件」菜单与欢迎页。 */
 export const recentFiles = ref<string[]>([])
 
-export function pushRecent(filePath: string): void {
-  const list = recentFiles.value.filter((p) => p !== filePath)
-  list.unshift(filePath)
-  recentFiles.value = list.slice(0, 12)
+export function pathKey(path: string): string {
+  const normalized = path.replace(/\\/g, '/').replace(/\/$/, '')
+  return /^(?:[a-z]:|\/\/)/i.test(normalized) ? normalized.toLowerCase() : normalized
+}
+
+function uniqueRecentPaths(paths: unknown[]): string[] {
+  const seen = new Set<string>()
+  const recent: string[] = []
+  for (const path of paths) {
+    if (typeof path !== 'string' || !path) continue
+    const key = pathKey(path)
+    if (seen.has(key)) continue
+    seen.add(key)
+    recent.push(path)
+    if (recent.length === 12) break
+  }
+  return recent
+}
+
+function writeRecent(paths: string[]): void {
+  recentFiles.value = uniqueRecentPaths(paths)
   try {
     localStorage.setItem('inkdown-recent', JSON.stringify(recentFiles.value))
   } catch {
@@ -321,10 +369,34 @@ export function pushRecent(filePath: string): void {
   }
 }
 
+export function pushRecent(filePath: string): void {
+  if (recentFiles.value[0] !== filePath) writeRecent([filePath, ...recentFiles.value])
+}
+
+export function removeRecent(filePath: string): void {
+  const key = pathKey(filePath)
+  writeRecent(recentFiles.value.filter(path => pathKey(path) !== key))
+}
+
+/** Update the entire history after a successful tree operation, including closed documents. */
+export function updateRecentPath(oldPath: string, newPath?: string): void {
+  const oldKey = pathKey(oldPath)
+  const prefixLength = oldPath.replace(/[\\/]+$/, '').length
+  const separator = newPath?.includes('\\') ? '\\' : '/'
+  const paths: string[] = []
+  for (const path of recentFiles.value) {
+    const key = pathKey(path)
+    if (key !== oldKey && !key.startsWith(oldKey + '/')) paths.push(path)
+    else if (newPath) paths.push(newPath + path.slice(prefixLength).replace(/[\\/]/g, separator))
+  }
+  writeRecent(paths)
+}
+
 export function loadRecent(): void {
   try {
     const raw = localStorage.getItem('inkdown-recent')
-    if (raw) recentFiles.value = JSON.parse(raw)
+    const paths: unknown = raw ? JSON.parse(raw) : []
+    if (Array.isArray(paths)) recentFiles.value = uniqueRecentPaths(paths)
   } catch {
     /* ignore */
   }

@@ -60,12 +60,7 @@ export function registerMuyaPlugins(): void {
     }
   })
   Muya.use(CodeBlockLanguageSelector)
-  Muya.use(LinkTools, {
-    jumpClick: (linkInfo: { href?: string } | null) => {
-      const href = linkInfo?.href
-      if (href && /^https?:\/\//.test(href)) window.inkdown.openExternal(href)
-    }
-  })
+  Muya.use(LinkTools)
   Muya.use(ParagraphFrontButton)
   Muya.use(ParagraphFrontMenu)
   Muya.use(ParagraphQuickInsertMenu)

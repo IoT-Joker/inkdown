@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
-import { getActiveTab, isDirty, state, closeTab, tabLabel, moveTab } from '../store'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { isDirty, state, closeTab, tabLabel, moveTab } from '../store'
 import { displayShortcutFor, executeCommand } from '../composables/useCommands'
 import { useFile } from '../composables/useFile'
 import { useI18n } from '../composables/useI18n'
@@ -12,7 +12,74 @@ watch(() => state.activeId, () => {
   nextTick(() => list.value?.querySelector('[aria-selected="true"]')?.closest('.tab')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }))
 })
 
+const pathMenu = ref<HTMLElement | null>(null)
+const menuTabId = ref<string | null>(null)
+const menuTab = computed(() => tabs.value.find(tab => tab.id === menuTabId.value))
+const copyFeedback = ref(false)
+let feedbackTimer: number | undefined
+onBeforeUnmount(() => window.clearTimeout(feedbackTimer))
+watch(menuTab, tab => { if (!tab) pathMenu.value?.hidePopover() })
+
+async function openPathMenu(id: string, x: number, y: number): Promise<void> {
+  menuTabId.value = id
+  await nextTick()
+  const menu = pathMenu.value
+  if (!menu || !menuTab.value) return
+  menu.showPopover()
+  menu.style.left = Math.max(4, Math.min(x, window.innerWidth - menu.offsetWidth - 4)) + 'px'
+  menu.style.top = Math.max(4, Math.min(y, window.innerHeight - menu.offsetHeight - 4)) + 'px'
+  menu.querySelector<HTMLButtonElement>('button:enabled')?.focus({ preventScroll: true })
+}
+
+function onMenuFocusOut(event: FocusEvent): void {
+  const next = event.relatedTarget
+  if (next instanceof Node && !pathMenu.value?.contains(next)) pathMenu.value?.hidePopover()
+}
+
+function menuKeys(event: KeyboardEvent): void {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  const items = Array.from(pathMenu.value?.querySelectorAll<HTMLButtonElement>('button:enabled') ?? [])
+  if (!items.length) return
+  event.preventDefault()
+  const index = items.indexOf(document.activeElement as HTMLButtonElement)
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+    : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+  items[next].focus()
+}
+
+async function tabAction(action: 'save' | 'copy' | 'reveal'): Promise<void> {
+  const tab = menuTab.value
+  pathMenu.value?.hidePopover()
+  if (!tab) return
+  if (action === 'save') { await useFile().saveTab(tab); return }
+  const path = tab.filePath
+  if (!path) return
+  if (action === 'copy') {
+    window.clearTimeout(feedbackTimer)
+    copyFeedback.value = false
+  }
+  try {
+    if (action === 'reveal') {
+      if (await window.inkdown.exists(path)) await window.inkdown.showItemInFolder(path)
+      else state.notice = { text: t('tab.pathMissing', { path }) }
+    } else if (await window.inkdown.writeClipboardText(path)) {
+      copyFeedback.value = true
+      feedbackTimer = window.setTimeout(() => { copyFeedback.value = false }, 1600)
+    } else {
+      state.notice = { text: t('tab.copyPathFailed') }
+    }
+  } catch {
+    state.notice = { text: t(action === 'copy' ? 'tab.copyPathFailed' : 'tab.revealFailed') }
+  }
+}
+
 function navigateTab(event: KeyboardEvent, index: number): void {
+  if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+    event.preventDefault()
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    void openPathMenu(tabs.value[index].id, rect.left, rect.bottom)
+    return
+  }
   const last = tabs.value.length - 1
   const destination = { ArrowLeft: (index + last) % (last + 1), ArrowRight: (index + 1) % (last + 1), Home: 0, End: last }[event.key]
   if (destination === undefined || event.altKey || event.ctrlKey || event.metaKey) return
@@ -50,7 +117,15 @@ async function onClose(id: string, e: MouseEvent): Promise<void> {
 
 /* ------------------------------ 标签拖拽排序 ------------------------------ */
 
+// Chromium focuses the tab button on mousedown, before it recognizes a drag.
+let focusBeforeDrag: HTMLElement | null = null
+function rememberDragFocus(id: string): void {
+  focusBeforeDrag = id !== state.activeId && document.activeElement instanceof HTMLElement
+    ? document.activeElement : null
+}
+
 function onDragStart(id: string, e: DragEvent): void {
+  focusBeforeDrag?.focus({ preventScroll: true })
   draggingId.value = id
   // 必须设置 data，否则部分平台上拖拽不会触发
   e.dataTransfer?.setData('text/plain', id)
@@ -77,6 +152,8 @@ function onDrop(id: string, e: DragEvent): void {
 }
 
 function onDragEnd(): void {
+  focusBeforeDrag?.focus({ preventScroll: true })
+  focusBeforeDrag = null
   resetDrag()
 }
 
@@ -101,19 +178,28 @@ function resetDrag(): void {
         }"
         :title="(tab.filePath || tab.title) + (isDirty(tab) ? t('tab.unsaved') : '')"
         draggable="true"
+        @contextmenu.prevent.stop="openPathMenu(tab.id, $event.clientX, $event.clientY)"
         @click="selectTab(tab.id)"
+        @mousedown.left="rememberDragFocus(tab.id)"
         @mousedown.middle="onClose(tab.id, $event)"
         @dragstart="onDragStart(tab.id, $event)"
         @dragover="onDragOver(tab.id, $event)"
         @drop="onDrop(tab.id, $event)"
         @dragend="onDragEnd"
       >
-        <button class="tab-title" role="tab" :id="'tab-button-' + tab.id" aria-controls="document-panel"
+        <button class="tab-title" role="tab" aria-haspopup="menu" :id="'tab-button-' + tab.id" aria-controls="document-panel"
           :aria-selected="tab.id === state.activeId" :tabindex="tab.id === state.activeId ? 0 : -1"
           @keydown="navigateTab($event, index)">{{ tabLabel(tab) }}</button>
         <button class="tab-close" :title="`${t('tab.close')} (${displayShortcutFor('file:closeTab')})`" @click="onClose(tab.id, $event)">×</button>
       </div>
     </div>
+    <div ref="pathMenu" popover="auto" role="menu" class="tab-path-menu" :aria-label="t('tab.pathMenu')"
+      @keydown="menuKeys" @focusout="onMenuFocusOut">
+      <button role="menuitem" :disabled="!menuTab?.filePath" @click="tabAction('copy')">{{ t('tab.copyPath') }}</button>
+      <button role="menuitem" :disabled="!menuTab?.filePath" @click="tabAction('reveal')">{{ t('tree.reveal') }}</button>
+      <button v-if="menuTab && !menuTab.filePath" role="menuitem" @click="tabAction('save')">{{ t('tab.saveFirst') }}</button>
+    </div>
+    <span role="status" class="path-feedback">{{ copyFeedback ? t('tab.pathCopied') : '' }}</span>
     <button v-if="state.deferredSessionFiles.length" class="tab-restore" :disabled="restoring"
       @click="restoreMore">{{ t('session.restoreMore', { count: state.deferredSessionFiles.length }) }}</button>
     <button class="tab-new" :title="`${t('tab.new')} (${displayShortcutFor('file:new')})`" @click="executeCommand('file:new')">+</button>
@@ -139,6 +225,36 @@ function resetDrag(): void {
   user-select: none;
   overflow: hidden;
 }
+.tab-path-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  min-width: 160px;
+  max-width: calc(100vw - 8px);
+  padding: 4px;
+  color: var(--ty-text);
+  background: var(--ty-bg);
+  border: 1px solid var(--ty-border);
+  border-radius: 6px;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 16%);
+}
+.tab-path-menu button {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-align: start;
+  cursor: pointer;
+}
+.tab-path-menu button:is(:hover, :focus-visible):enabled { background: var(--ty-hover); }
+.tab-path-menu button:disabled { color: var(--ty-muted); opacity: .6; cursor: default; }
+.path-feedback { align-self: center; color: var(--ty-muted); font-size: 12px; white-space: nowrap; }
+.path-feedback:not(:empty) { margin-inline: 8px; }
 .tab-list {
   display: flex;
   flex: 1;

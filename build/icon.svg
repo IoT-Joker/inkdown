@@ -1,33 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
   <defs>
-    <!-- 背景：蓝紫渐变，保持品牌调性 -->
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#4F7CF7" />
-      <stop offset="100%" stop-color="#7C5CF6" />
+    <linearGradient id="ink" x2="85%" y2="100%">
+      <stop stop-color="#5956bf" />
+      <stop offset="1" stop-color="#343079" />
     </linearGradient>
-    <!-- 顶部柔光 -->
-    <radialGradient id="glow" cx="0.5" cy="0.05" r="0.95">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28" />
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
-    </radialGradient>
   </defs>
-
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)" />
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#glow)" />
-
-  <!-- 纸张：右上角折角，文本编辑器最通用的识别形状 -->
-  <path
-    d="M19 11 A2 2 0 0 1 21 9 H36 L45 18 V53 A2 2 0 0 1 43 55 H21 A2 2 0 0 1 19 53 Z"
-    fill="#FFFFFF"
-  />
-  <!-- 折角背面 -->
-  <path d="M36 9 L45 18 H38 A2 2 0 0 1 36 16 Z" fill="#C7D2FE" />
-
-  <!-- 文字行：长短不一，暗示标题与正文的层级 -->
-  <rect x="24" y="24.5" width="17" height="3.6" rx="1.8" fill="#4338CA" />
-  <rect x="24" y="32" width="17" height="3.6" rx="1.8" fill="#A5B4FC" />
-  <rect x="24" y="39.5" width="8" height="3.6" rx="1.8" fill="#A5B4FC" />
-
-  <!-- 插入光标：琥珀色，点出「正在编辑」 -->
-  <rect x="34.5" y="37.8" width="3.2" height="7" rx="1.6" fill="#F59E0B" />
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#ink)" />
+  <g transform="translate(-1 1) rotate(38 32 32)">
+    <path fill="#fffcf5" d="M20 12h18l8 8v10q0 2-1.5 4L33.5 52V35.7a4.3 4.3 0 1 0-3 0V52l-11-18Q18 32 18 30V14q0-2 2-2Z" />
+    <path fill="#b6b5f5" d="m38 12 8 8h-6a2 2 0 0 1-2-2Z" />
+  </g>
 </svg>

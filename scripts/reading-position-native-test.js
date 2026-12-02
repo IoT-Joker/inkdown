@@ -13,7 +13,7 @@ async function run() {
   const link = path.join(directory, 'link.md')
   const section = name => '# ' + name + '\n\n' + Array.from({ length: 36 }, (_, i) => 'Paragraph ' + i + ' of ' + name + '.').join('\n\n') + '\n\n'
   fs.writeFileSync(file, ['Intro','Middle','Destination','Appendix'].map(section).join(''))
-  fs.writeFileSync(link, '# Link\n\n[Go](chapters.md#destination)\n')
+  fs.writeFileSync(link, section('Lead') + '## Source table\n\n| File |\n| --- |\n| [Go](chapters.md#destination) |\n\n' + section('Tail'))
   const runner = path.join(directory, 'runner.cjs')
   fs.copyFileSync(__filename, runner)
   for (const phase of ['first','restart']) {
@@ -31,7 +31,7 @@ async function run() {
     })
     assert.ok(fs.existsSync(path.join(directory, phase + '.passed')), 'Native process did not finish its assertions')
   }
-  console.log('PASS: reopen, anchor, independent file, unnamed draft, restart and two-page resume')
+  console.log('PASS: source table, cross-document Back/Forward, fragment, saved position, restart and two-page resume')
 }
 
 async function checkWindow() {
@@ -76,8 +76,18 @@ async function checkWindow() {
       window.__inkdownApp.setActive(doc.id)
     })
     await evaluate(() => window.__inkdownCommands.execute('file:closeTab'))
-    await evaluate(() => [...window.__inkdownMuya.domNode.querySelectorAll('.mu-link,a')].find(el => el.getAttribute('href')?.includes('#destination')).click())
+    await until(() => window.__inkdownApp.activeTab().filePath.endsWith('link.md'), 'return to the source file')
+    await evaluate(() => {
+      const link = window.__inkdownMuya.domNode.querySelector('td .mu-link, td a')
+      link.scrollIntoView({block:'center'})
+      window.sourceTableY = window.placeTest.scroller.scrollTop
+      link.click()
+    })
     await until(() => window.placeTest.resume() && Math.abs(window.placeTest.scroller.scrollTop - window.placeTest.offset('Destination')) < 10, 'fragment has priority')
+    await evaluate(() => window.__inkdownMuya.domNode.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowLeft', altKey:true, bubbles:true})))
+    await until(() => window.__inkdownApp.activeTab().filePath.endsWith('link.md') && window.sourceTableY > 100 && Math.abs(window.placeTest.scroller.scrollTop - window.sourceTableY) < 3, 'Alt+Left restores the originating table')
+    await evaluate(() => document.querySelector('.reading-forward').click())
+    await until(() => window.__inkdownApp.activeTab().filePath.endsWith('chapters.md') && Math.abs(window.placeTest.scroller.scrollTop - window.placeTest.offset('Destination')) < 10, 'Forward returns to the linked heading')
     await evaluate(() => window.placeTest.resume().click())
     await until(() => Math.abs(window.placeTest.scroller.scrollTop - window.placeTest.offset('Middle') - 100) < 10,'explicit saved position')
     await evaluate(() => window.__inkdownCommands.execute('file:new'))
@@ -101,6 +111,37 @@ async function checkWindow() {
       const heading = window.placeTest.heading('Middle').getBoundingClientRect()
       return scroller.scrollLeft > 0 && heading.left >= view.left - 5 && heading.left < view.right
     }, 'matching chapter in the two-page viewport after insertion')
+    await evaluate(p => window.__inkdownApp.openPath(p), path.join(dir, 'link.md'))
+    await until(() => window.__inkdownApp.activeTab().filePath.endsWith('link.md') && document.querySelectorAll('.columns-snap').length > 2, 'two-page link source ready')
+    await evaluate(() => window.__inkdownMuya.domNode.querySelector('td .mu-link, td a').scrollIntoView({inline:'start'}))
+    await until(() => window.placeTest.scroller.scrollLeft > 0, 'table on a later page')
+    await delay(200)
+    await evaluate(() => {
+      window.sourcePageX = window.placeTest.scroller.scrollLeft
+      window.__inkdownMuya.domNode.querySelector('td .mu-link, td a').click()
+    })
+    await until(() => window.__inkdownApp.activeTab().filePath.endsWith('chapters.md') && !document.querySelector('.reading-back').disabled, 'linked reader shows Back')
+    await delay(180)
+    await evaluate(() => document.querySelector('.reading-back').click())
+    await until(() => window.__inkdownApp.activeTab().filePath.endsWith('link.md') && Math.abs(window.placeTest.scroller.scrollLeft - window.sourcePageX) < 3, 'same pair of pages restored')
+    await evaluate(() => window.__inkdownMuya.domNode.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', altKey:true, bubbles:true})))
+    await until(() => window.__inkdownApp.activeTab().filePath.endsWith('chapters.md') && window.placeTest.scroller.scrollLeft > 0, 'Alt+Right follows the two-page trip')
+
+    // Switch away before the second batch. Revisiting must finish the tree exactly once.
+    const large = path.join(dir, 'large.md')
+    const paragraphs = Array.from({length: 2100}, (_, i) => 'Batch paragraph ' + i)
+    fs.writeFileSync(large, paragraphs.join('\n\n') + '\n\n## Last chapter\n')
+    await evaluate(async file => {
+      const origin = window.__inkdownApp.activeTab().id
+      await window.__inkdownApp.openPath(file)
+      window.__inkdownLoad(window.__inkdownApp.activeTab().content)
+      if (!window.__inkdownMuya.editor.scrollPage.isRendering) throw Error('Reload must exercise the batched renderer')
+      window.__inkdownApp.setActive(origin)
+    }, large)
+    await delay(100)
+    await evaluate(file => window.__inkdownApp.openPath(file), large)
+    await until(() => !window.__inkdownMuya.editor.scrollPage.isRendering && !!window.placeTest.heading('Last chapter'), 'interrupted batch resumes when the tab is reattached')
+    assert.equal(await evaluate(() => [...window.__inkdownMuya.domNode.querySelectorAll('.mu-atx-heading')].filter(el => el.textContent.includes('Last chapter')).length), 1)
   }
   fs.writeFileSync(path.join(dir, process.env.INKDOWN_POSITION_PHASE + '.passed'), 'passed')
   app.exit(0)

@@ -1,7 +1,9 @@
 import { app, dialog, ipcMain, shell, clipboard, BrowserWindow } from 'electron'
 import { promises as fsp, constants } from 'node:fs'
-import { watch, type FSWatcher } from 'node:fs'
+import { realpathSync, statSync, watch, type BigIntStats, type FSWatcher } from 'node:fs'
 import { basename, dirname, extname, join, resolve } from 'node:path'
+import { tableClipboardFormats, type ClipboardCell, type TableCopyScope } from '../shared/tableClipboard'
+import { localLinkFileKind } from '../shared/localLink'
 import { getMainWindow } from './window'
 import { buildAppMenu, setShortcutOverrides } from './menu'
 import { getLocale, setLocale } from './locale'
@@ -30,31 +32,34 @@ const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.s
  * 20 MB 的 Markdown 大约相当于 20 万行，全量渲染会长时间卡住界面。
  */
 const LARGE_FILE_BYTES = 20 * 1024 * 1024
-const watchers = new Map<string, FSWatcher>()
+interface DocumentWatch {
+  watcher: FSWatcher
+  // Completed and overlapping saves whose rename events may still be queued.
+  ownVersions: Map<string, 'pending' | 'installed'>
+}
 
-/**
- * 本进程最近写过的文件：路径 → 写入时刻。
- *
- * fs.watch 无法区分「谁改的文件」，所以应用保存后也会触发变更事件。
- * 记录自写时刻，事件到达时若在该时间窗内就忽略，
- * 避免把「自己保存」误报成「外部修改」。
- *
- * 用时间窗而不是比对 mtime：写入与监听事件之间存在竞争，
- * 且 mtime 精度有限，比对容易产生假阳性。
- */
-const selfWrites = new Map<string, number>()
+const watchers = new Map<string, DocumentWatch>()
 
-/** 自写保护窗口（毫秒）。窗口外的变更一律视为外部改动。 */
-const SELF_WRITE_WINDOW_MS = 2000
+// File identity and data timestamp survive moving the flushed temporary file.
+function dataVersion(stat: BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`
+}
 
-/** 判定某次变更是否来自本进程的自写动作。 */
-function isSelfWrite(filePath: string): boolean {
-  const at = selfWrites.get(filePath)
-  if (at === undefined) return false
-  const within = Date.now() - at <= SELF_WRITE_WINDOW_MS
-  // 超出窗口即清理，避免陈旧记录长期压制真实的外部改动
-  if (!within) selfWrites.delete(filePath)
-  return within
+async function installDocument(temporary: string, target: string, filePath: string): Promise<void> {
+  const versions = watchers.get(filePath)?.ownVersions
+  if (!versions) return fsp.rename(temporary, target)
+
+  const version = dataVersion(await fsp.stat(temporary, { bigint: true }))
+  const superseded = [...versions].filter(([, state]) => state === 'installed')
+  versions.set(version, 'pending')
+  try {
+    await fsp.rename(temporary, target)
+  } catch (error) {
+    versions.delete(version)
+    throw error
+  }
+  versions.set(version, 'installed')
+  for (const [older] of superseded) versions.delete(older)
 }
 
 interface DirEntry {
@@ -165,8 +170,6 @@ export function registerIpc(): void {
         throw new Error(translate(getLocale(), 'notice.saveConflict'))
       }
     }
-    // 先记录写入时刻，覆盖 fs.watch 事件早于写入完成到达的竞争窗口
-    selfWrites.set(filePath, Date.now())
     // Replace only a completely written, flushed sibling file. An interrupted
     // write must not truncate the user's current document.
     const target = await fsp.realpath(filePath).catch((error: NodeJS.ErrnoException) => {
@@ -178,14 +181,9 @@ export function registerIpc(): void {
     const handle = await fsp.open(temporary, 'wx', mode)
     try {
       try { await handle.writeFile(content, 'utf8'); await handle.sync() } finally { await handle.close() }
-      await fsp.rename(temporary, target)
+      await installDocument(temporary, target, filePath)
     } finally {
       await fsp.unlink(temporary).catch(() => {})
-    }
-    if (watchers.has(filePath)) {
-      watchers.get(filePath)!.close()
-      watchers.delete(filePath)
-      watchDocument(filePath)
     }
     const stat = await fsp.stat(filePath)
     return { filePath, mtimeMs: stat.mtimeMs }
@@ -269,9 +267,8 @@ export function registerIpc(): void {
   ipcMain.handle('fs:watch', async (_e, filePath: string) => watchDocument(filePath))
 
   ipcMain.handle('fs:unwatch', async (_e, filePath: string) => {
-    watchers.get(filePath)?.close()
+    watchers.get(filePath)?.watcher.close()
     watchers.delete(filePath)
-    selfWrites.delete(filePath)
     return true
   })
 
@@ -370,6 +367,24 @@ export function registerIpc(): void {
     return result.response
   })
 
+  ipcMain.handle('shell:openLocalLink', async (event, path: unknown) => {
+    if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error('Local links require the editor window')
+    }
+    const kind = localLinkFileKind(path)
+    if (!kind || typeof path !== 'string' || (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(path))) {
+      throw new Error('Unsupported local link')
+    }
+    const real = await fsp.realpath(path)
+    if (localLinkFileKind(real) !== kind) throw new Error('Unsupported local link target')
+    const stat = await fsp.lstat(real)
+    if (!stat.isFile()) throw new Error('Local link target is not a regular file')
+    if (kind === 'document') return real
+    if (process.platform !== 'win32' && (stat.mode & 0o111)) throw new Error('Executable link target')
+    const error = await shell.openPath(real)
+    if (error) throw new Error(error)
+    return null
+  })
   ipcMain.handle('shell:openExternal', async (_e, url: string) => {
     if (typeof url === 'string' && /^(https?:\/\/|mailto:)/i.test(url)) await shell.openExternal(url)
   })
@@ -383,6 +398,17 @@ export function registerIpc(): void {
     clipboard.writeText(text)
     // The Windows backend can silently decline a write when the clipboard is busy.
     return clipboard.readText() === text
+  })
+  ipcMain.handle('clipboard:writeTable', (_e, rows: ClipboardCell[][], scope: TableCopyScope) => {
+    if ((scope !== 'cell' && scope !== 'table') || !Array.isArray(rows) || !rows.length ||
+      !rows.every(row => Array.isArray(row) && row.every(cell => typeof cell?.text === 'string' && typeof cell.header === 'boolean')) ||
+      (scope === 'cell' && (rows.length !== 1 || rows[0].length !== 1))) return false
+    const formats = tableClipboardFormats(rows, scope)
+    clipboard.write(formats)
+    // Windows may decline a busy clipboard without throwing. The HTML also
+    // distinguishes a successful empty-cell copy from an empty clipboard.
+    return clipboard.readHTML().includes(formats.html) &&
+      clipboard.readText().replace(/\r\n/g, '\n') === formats.text.replace(/\r\n/g, '\n')
   })
   ipcMain.handle('clipboard:readImage', () => {
     const image = clipboard.readImage()
@@ -502,24 +528,38 @@ async function writeUniqueImage(dir: string, stem: string, ext: string, write: (
 function watchDocument(filePath: string): boolean {
   if (watchers.has(filePath)) return true
   try {
-    const watcher = watch(filePath, { persistent: false }, async () => {
-      if (isSelfWrite(filePath)) return
+    const target = realpathSync.native(filePath)
+    const fileName = basename(target)
+    const ownVersions: DocumentWatch['ownVersions'] = new Map()
+    const initial = statSync(target, { bigint: true })
+    let observed = dataVersion(initial) + ':' + initial.ctimeNs
+    const watcher = watch(dirname(target), { persistent: false }, async (event, name) => {
+      if (name && name !== fileName &&
+          (process.platform !== 'win32' || name.toLowerCase() !== fileName.toLowerCase())) return
       try {
-        const { mtimeMs } = await fsp.stat(filePath)
-        getMainWindow()?.webContents.send('fs:fileChanged', filePath, mtimeMs)
+        const stat = await fsp.stat(target, { bigint: true })
+        if (watchers.get(filePath)?.watcher !== watcher) return
+        const version = dataVersion(stat)
+        const stamp = version + ':' + stat.ctimeNs
+        if (!name && stamp === observed) return
+        observed = stamp
+        // Our writer only renames into this name. A named in-place change is
+        // external even if the editor preserved the size and modification time.
+        if ((!name || event === 'rename') && ownVersions.has(version)) return
+        getMainWindow()?.webContents.send('fs:fileChanged', filePath, Number(stat.mtimeNs) / 1e6)
       } catch { /* File may have been deleted or moved. */ }
     })
     watcher.on('error', () => {
       watcher.close()
-      if (watchers.get(filePath) === watcher) watchers.delete(filePath)
+      if (watchers.get(filePath)?.watcher === watcher) watchers.delete(filePath)
     })
-    watchers.set(filePath, watcher)
+    watchers.set(filePath, { watcher, ownVersions })
     return true
   } catch { return false }
 }
 
 export function closeAllWatchers(): void {
-  watchers.forEach((w) => w.close())
+  watchers.forEach(({ watcher }) => watcher.close())
   watchers.clear()
 }
 

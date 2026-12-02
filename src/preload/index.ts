@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { ClipboardCell, TableCopyScope } from '../shared/tableClipboard'
 import type { RecoveryChange, RecoveryList } from '../shared/recoveryTypes'
 import type { ExportFileOptions, ExportOptions, ExportPreviewLayout, ExportPreviewPage } from '../shared/exportOptions'
 
@@ -42,11 +43,14 @@ const api = {
   messageBox: (message: string, detail: string, buttons: string[]) =>
     ipcRenderer.invoke('dialog:message', message, detail, buttons),
 
+  openLocalLink: (path: string): Promise<string | null> => ipcRenderer.invoke('shell:openLocalLink', path),
   openExternal: (url: string) => ipcRenderer.invoke('shell:openExternal', url),
   showItemInFolder: (targetPath: string) => ipcRenderer.invoke('shell:showItemInFolder', targetPath),
 
   readClipboardText: () => ipcRenderer.invoke('clipboard:readText'),
   writeClipboardText: (text: string) => ipcRenderer.invoke('clipboard:writeText', text),
+  writeClipboardTable: (rows: ClipboardCell[][], scope: TableCopyScope): Promise<boolean> =>
+    ipcRenderer.invoke('clipboard:writeTable', rows, scope),
   readClipboardImage: () => ipcRenderer.invoke('clipboard:readImage'),
 
   setTitle: (title: string) => ipcRenderer.invoke('window:setTitle', title),

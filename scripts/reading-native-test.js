@@ -132,11 +132,13 @@ if(!process.versions.electron){
     await run(()=>document.querySelector('.view-switch button:last-child').click());await wait(100)
     await run(()=>{const ta=document.querySelector('.source-editor');ta.focus();ta.setSelectionRange(ta.value.length,ta.value.length)});await win.webContents.insertText('\n\nSource edit accepted.');await wait(100)
     check('Source remains editable',await run(()=>window.__inkdownApp.activeTab().content.includes('Source edit accepted.')))
-    await run(()=>document.querySelectorAll('.view-switch button')[1].click());await wait(100)
+    await run(()=>document.querySelector('.source-preview-toggle').click());await wait(100)
     check('Split remains an editable source view',await run(()=>window.__inkdownApp.viewMode()==='split'&&!document.querySelector('.source-editor').readOnly))
     await run(()=>document.querySelector('.view-switch button:first-child').click());await wait(140)
-    // 回到所见即所得默认是可编辑；再点一次状态栏按钮才进入阅读态。
-    await run(async()=>{ if(!window.__inkdownApp.readingMode()) { document.querySelector('.view-switch button:first-child').click() } });await wait(160)
+    check('Read only explicitly selects the protected view from Source Preview',await run(()=>window.__inkdownApp.readingMode() && document.querySelector('.view-read').getAttribute('aria-pressed')==='true'))
+    await run(()=>document.querySelector('.view-edit').click());await wait(100)
+    check('Edit explicitly unlocks the same document',await run(()=>!window.__inkdownApp.readingMode() && document.querySelector('.view-edit').getAttribute('aria-pressed')==='true'))
+    await run(()=>document.querySelector('.view-read').click());await wait(100)
     check('returning to Reading locks a rebuilt tree',await run(()=>window.__inkdownMuya.domNode.contentEditable==='false'&&!window.__inkdownMuya.domNode.querySelector('[contenteditable="true"]')))
     await run(()=>{window.__inkdownLoad('# A\n\n[B](#b)\n\n> # Nested\n\n'+Array.from({length:45},(_,i)=>'Nested fixture paragraph '+i).join('\n\n')+'\n\n# B\n\nTarget B.');document.querySelector('.view-switch button:first-child').click()});await wait(140)
     // 载入新文档后回到所见即所得默认可编辑；显式进入阅读态再测跳转

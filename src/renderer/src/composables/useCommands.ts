@@ -1,6 +1,6 @@
 import { reactive } from 'vue'
-import { getActiveTab, state, persistView, createTab, closeTab, settings, persistSettings, clearRecent } from '../store'
-import { useFile } from './useFile'
+import { getActiveTab, state, persistView, createTab, closeTab, settings, persistSettings, clearRecent, closedTabs, closedTabEditor, moveTab, pathKey, pushRecent } from '../store'
+import { baseName, useFile } from './useFile'
 import { translate } from '../../../shared/i18n'
 import { currentLocale } from './useI18n'
 import { readingCommandAllowed } from '../editor/reading'
@@ -63,6 +63,7 @@ export const DEFAULT_SHORTCUTS: CommandShortcut[] = [
   { id: 'file:save', keys: 'Ctrl+S' },
   { id: 'file:saveAs', keys: 'Ctrl+Shift+S' },
   { id: 'file:closeTab', keys: 'Ctrl+W' },
+  { id: 'file:reopenClosed', keys: 'Ctrl+Shift+T' },
   { id: 'app:preferences', keys: 'Ctrl+,' },
   { id: 'edit:undo', keys: 'Ctrl+Z' },
   { id: 'edit:redo', keys: 'Ctrl+Shift+Z' },
@@ -139,6 +140,7 @@ const COMMAND_LABEL_KEYS: Record<string, string> = {
   'edit:copyHtml': 'menu.edit.copyHtml',
   'edit:pastePlain': 'menu.edit.pastePlain',
   'reading:back': 'reading.back',
+  'reading:forward': 'reading.forward',
   'edit:copy': 'reading.copy',
   'edit:selectAll': 'reading.selectAll',
   'view:toggleSplit': 'view.splitPreview',
@@ -288,8 +290,10 @@ export function captureShortcut(event: KeyboardEvent): CapturedShortcut | null {
 
 /** Reading roots stop Muya keyboard listeners while retaining application shortcuts. */
 export function dispatchReadingShortcut(event: KeyboardEvent): void {
-  if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowLeft') {
-    event.preventDefault(); void executeCommand('reading:back'); return
+  if (event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+    event.preventDefault()
+    void executeCommand(event.key === 'ArrowLeft' ? 'reading:back' : 'reading:forward')
+    return
   }
   if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a') {
     event.preventDefault(); void executeCommand('edit:selectAll'); return
@@ -306,7 +310,7 @@ export function dispatchReadingShortcut(event: KeyboardEvent): void {
 export function installShortcutDispatcher(): () => void {
   const onKeydown = (event: KeyboardEvent): void => {
     const form = (event.target as HTMLElement | null)?.closest?.('input,textarea,select,[contenteditable="true"]')
-    if (state.readingMode && !form && (event.altKey && event.key === 'ArrowLeft' || (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a')) {
+    if (state.readingMode && !form && (event.altKey && ['ArrowLeft', 'ArrowRight'].includes(event.key) || (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a')) {
       dispatchReadingShortcut(event); return
     }
     const captured = captureShortcut(event)
@@ -324,6 +328,48 @@ export function installShortcutDispatcher(): () => void {
   }
   window.addEventListener('keydown', onKeydown)
   return () => window.removeEventListener('keydown', onKeydown)
+}
+
+let pendingReopen: Promise<void> = Promise.resolve()
+
+async function reopenClosedTab(): Promise<void> {
+  const { openPath } = useFile()
+  while (closedTabs.length) {
+    const index = closedTabs.length - 1
+    const entry = closedTabs.pop()!
+    const key = pathKey(entry.path)
+    const findOpen = () => state.tabs.find(tab => tab.filePath && pathKey(tab.filePath) === key)
+    const existing = findOpen()
+    if (existing) {
+      await openPath(entry.path)
+      return
+    }
+    try {
+      // Load without activating, so the editor sees the correct reading state on entry.
+      await openPath(entry.path, { activate: false })
+    } catch (error) {
+      if (/\b(?:ENOENT|ENOTDIR)\b/.test(String(error))) continue
+      closedTabs.splice(index, 0, entry)
+      state.notice = { text: t('file.openFailed', { name: baseName(entry.path), error: String(error) }) }
+      return
+    }
+    const tab = findOpen()
+    if (!tab) { // The user cancelled the large-file prompt.
+      closedTabs.splice(index, 0, entry)
+      return
+    }
+    if (state.activeId === tab.id) return // Also opened explicitly during I/O.
+    const at = state.tabs[entry.index]
+    if (at) moveTab(tab.id, at.id, true)
+    tab.readingMode = entry.reading
+    state.activeId = tab.id
+    state.viewMode = entry.view.mode
+    state.wysiwygColumns = entry.view.columns
+    pushRecent(entry.path)
+    await closedTabEditor.restore?.(tab, entry.view)
+    return
+  }
+  state.notice = { text: t('file.noClosedTabs') }
 }
 
 /** 全局视图类命令，与编辑器无关，应用启动时注册一次。 */
@@ -433,13 +479,18 @@ export function registerGlobalCommands(): void {
       const filePath = typeof payload === 'string' ? payload : ''
       if (!filePath) return
       const { openPath } = useFile()
-      await openPath(filePath)
+      try { await openPath(filePath) }
+      catch (error) { state.notice = { text: t('file.openFailed', { name: filePath, error: String(error) }) } }
     },
     'file:clearRecent': () => {
       clearRecent()
     },
     'file:new': () => {
       createTab({ content: '' })
+    },
+    'file:reopenClosed': () => {
+      pendingReopen = pendingReopen.then(reopenClosedTab, reopenClosedTab)
+      return pendingReopen
     },
     'file:closeTab': async () => {
       const tab = getActiveTab()

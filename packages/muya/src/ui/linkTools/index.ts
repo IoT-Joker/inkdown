@@ -178,7 +178,10 @@ class LinkTools extends BaseFloat {
             }
 
             case 'jump':
-                this.options.jumpClick?.(this._linkInfo);
+                if (this.options.jumpClick)
+                    this.options.jumpClick(this._linkInfo);
+                else if (this._linkInfo?.href)
+                    this.muya.eventCenter.emit('format-click', { event, formatType: 'link', data: this._linkInfo });
                 this.hide();
                 break;
         }

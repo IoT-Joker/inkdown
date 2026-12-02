@@ -1,7 +1,9 @@
-import { state, type Tab } from '../store'
-import { closeTab, getActiveTab, isDirty, pushRecent, settings } from '../store'
+import { shallowReactive } from 'vue'
+import { closeTab, getActiveTab, isDirty, pathKey, pushRecent, updateRecentPath, settings, state, type Tab } from '../store'
 import { translate } from '../../../shared/i18n'
 import { currentLocale } from './useI18n'
+
+export { pathKey }
 
 /** 取当前语言的文案（useFile 是普通函数，不经过组件上下文）。 */
 function t(key: string, params?: Record<string, string | number>): string {
@@ -10,6 +12,7 @@ function t(key: string, params?: Record<string, string | number>): string {
 
 const pendingSaves = new Map<Tab, Promise<boolean>>()
 const pendingMoves = new Map<Tab, Promise<void>>()
+const writingPaths = new Map<string, { tab: Tab; done: Promise<boolean> }>()
 const openingFiles = new Map<string, Promise<void>>()
 
 /**
@@ -19,30 +22,107 @@ const openingFiles = new Map<string, Promise<void>>()
  */
 const MAX_RESTORE_TABS = 20
 
-export function pathKey(path: string): string {
-  const normalized = path.replace(/\\/g, '/').replace(/\/$/, '')
-  return /^(?:[a-z]:|\/\/)/i.test(normalized) ? normalized.toLowerCase() : normalized
-}
-
 function belongsTo(path: string | null, parent: string): boolean {
   return !!path && (pathKey(path) === pathKey(parent) || pathKey(path).startsWith(pathKey(parent) + '/'))
+}
+
+export interface FileNotice {
+  order: number
+  tabId: string
+  filePath: string
+  text: string
+}
+
+export interface FileComparison {
+  notice: FileNotice
+  currentText: string
+  diskText: string
+}
+
+// Order by the originating event, even when an earlier save fails late.
+let noticeOrder = 0
+const fileNotices = shallowReactive(new Map<string, FileNotice>())
+const busyNotices = shallowReactive(new Set<FileNotice>())
+
+function tabAtPath(key: string): Tab | undefined {
+  return state.tabs.find(tab => tab.filePath && pathKey(tab.filePath) === key)
+}
+
+function latestFileNotice(): FileNotice | undefined {
+  if (state.notice) return
+  let latest: FileNotice | undefined
+  for (const notice of fileNotices.values()) {
+    if (!latest || notice.order > latest.order) latest = notice
+  }
+  return latest
+}
+
+function notifyFile(tab: Tab, text: string, order = ++noticeOrder): void {
+  if (!tab.filePath) return
+  fileNotices.set(tab.id, { order, tabId: tab.id, filePath: tab.filePath, text })
+}
+
+function noticeOwner(notice: FileNotice): Tab | undefined {
+  if (fileNotices.get(notice.tabId) !== notice) return
+  const tab = tabAtPath(pathKey(notice.filePath))
+  return tab?.id === notice.tabId ? tab : undefined
+}
+
+function dismissFileNotice(notice: FileNotice): void {
+  if (fileNotices.get(notice.tabId) === notice) fileNotices.delete(notice.tabId)
+}
+
+function pruneFileNotices(): void {
+  for (const notice of fileNotices.values()) if (!noticeOwner(notice)) dismissFileNotice(notice)
+}
+
+function externalChange(filePath: string): void {
+  const tab = tabAtPath(pathKey(filePath))
+  if (!tab) return
+  state.notice = null
+  notifyFile(tab, t('notice.externalChange', { name: tab.title }))
+}
+
+async function withTabIO(tab: Tab, operation: () => Promise<boolean>): Promise<boolean> {
+  const pending = Promise.all([pendingSaves.get(tab), pendingMoves.get(tab)])
+    .catch(() => false)
+    .then(() => state.tabs.includes(tab) && operation())
+  pendingSaves.set(tab, pending)
+  try { return await pending } finally {
+    if (pendingSaves.get(tab) === pending) pendingSaves.delete(tab)
+  }
+}
+
+// Muya batches input until the next frame. Flush before taking a snapshot
+// and before committing a disk read, including edits made while I/O ran.
+function flushActiveEdits(tab: Tab): void {
+  if (state.activeId === tab.id && state.viewMode === 'wysiwyg' && !tab.readingMode) {
+    const editor = (window as unknown as { __inkdownMuya?: { flush(): void } }).__inkdownMuya
+    editor?.flush()
+  }
 }
 
 /** 文件读写与标签页管理。所有磁盘操作都经由 preload 桥接。 */
 export function useFile() {
   async function openPath(filePath: string, options: { activate?: boolean } = {}): Promise<void> {
     const activate = options.activate !== false
-    const existing = state.tabs.find((t) => t.filePath && pathKey(t.filePath) === pathKey(filePath))
+    const key = pathKey(filePath)
+    while (writingPaths.has(key)) await writingPaths.get(key)!.done.catch(() => false)
+    const existing = tabAtPath(key)
     if (existing) {
-      if (activate) state.activeId = existing.id
-      pushRecent(filePath)
+      if (activate) {
+        state.activeId = existing.id
+        pushRecent(existing.filePath!)
+      }
       return
     }
-    const key = pathKey(filePath)
     if (openingFiles.has(key)) {
       await openingFiles.get(key)
       const opened = state.tabs.find(tab => tab.filePath && pathKey(tab.filePath) === key)
-      if (activate && opened) state.activeId = opened.id
+      if (activate && opened) {
+        state.activeId = opened.id
+        pushRecent(opened.filePath!)
+      }
       return
     }
     const opening = (async () => {
@@ -58,7 +138,7 @@ export function useFile() {
         state.deferredSessionFiles = state.deferredSessionFiles.filter(path => pathKey(path) !== key)
       }
       void window.inkdown.watch(filePath)
-      pushRecent(filePath)
+      if (activate) pushRecent(filePath)
     })()
     openingFiles.set(key, opening)
     try { await opening } finally { openingFiles.delete(key) }
@@ -127,44 +207,132 @@ export function useFile() {
 
   async function saveTab(tab: Tab | undefined = getActiveTab(), forceDialog = false): Promise<boolean> {
     if (!tab) return false
-    const pending = Promise.all([pendingSaves.get(tab), pendingMoves.get(tab)])
-      .catch(() => false)
-      .then(() => writeTab(tab, forceDialog))
-    pendingSaves.set(tab, pending)
+    // createTab may return the raw object. Queue I/O on the store's tab.
+    const owner = state.tabs.find(item => item.id === tab.id)
+    if (!owner) return false
+    const previous = fileNotices.get(owner.id)
+    const previousMessage = state.notice
+    const order = ++noticeOrder
     try {
-      return await pending
+      return await withTabIO(owner, () => writeTab(owner, forceDialog))
     } catch (error) {
-      const conflict = String(error).includes(t('notice.saveConflict'))
-      state.notice = { text: t('notice.saveFailed', { name: tab.title, error: String(error) }),
-        ...(conflict && tab.filePath ? { action: 'reload', filePath: tab.filePath } : {}) }
+      if (state.tabs.includes(owner) && fileNotices.get(owner.id) === previous) {
+        const text = t('notice.saveFailed', { name: owner.title, error: String(error) })
+        if (String(error).includes(t('notice.saveConflict')) && owner.filePath) {
+          if (state.notice === previousMessage) state.notice = null
+          notifyFile(owner, text, order)
+        } else if (state.notice === previousMessage && (latestFileNotice()?.order ?? 0) <= order) {
+          state.notice = { text }
+        }
+      }
       return false
-    } finally {
-      if (pendingSaves.get(tab) === pending) pendingSaves.delete(tab)
     }
   }
 
-  async function writeTab(tab: Tab, forceDialog: boolean): Promise<boolean> {
-    let target = tab.filePath
-    if (!target || forceDialog) {
-      const picked = await window.inkdown.saveAsDialog(tab.title.endsWith('.md') ? tab.title : `${tab.title}.md`)
-      if (!picked) return false
-      target = picked
+  async function writeTab(tab: Tab, forceDialog: boolean, copy?: FileNotice): Promise<boolean> {
+    const choosingPath = !tab.filePath || forceDialog
+    const valid = () => state.tabs.includes(tab) && (!copy || !!noticeOwner(copy))
+    while (valid()) {
+      const target = choosingPath
+        ? await window.inkdown.saveAsDialog(tab.title.endsWith('.md') ? tab.title : `${tab.title}.md`)
+        : tab.filePath
+      if (!target || !valid()) return false
+      const key = pathKey(target)
+      // An Open that started first may still be reading its future tab.
+      while (openingFiles.has(key)) await openingFiles.get(key)!.catch(() => {})
+      if (!valid()) return false
+      const owner = tabAtPath(key) ?? writingPaths.get(key)?.tab
+      if (owner && (owner.id !== tab.id || copy)) {
+        const choice = await window.inkdown.messageBox(t('file.destinationInUse'), target,
+          [t('file.switchToTab'), t('file.chooseName'), t('dialog.cancel')])
+        if (!valid()) return false
+        if (choice === 1) continue
+        if (choice === 0 && state.tabs.includes(owner)) state.activeId = owner.id
+        return false
+      }
+
+      flushActiveEdits(tab)
+      const snapshot = tab.content
+      const content = settings.lineEnding === 'crlf'
+        ? snapshot.replace(/\r?\n/g, '\r\n') : snapshot.replace(/\r\n/g, '\n')
+      const expected = tab.filePath && pathKey(tab.filePath) === key ? tab.savedContent : undefined
+      const done = (async () => {
+        const { mtimeMs } = await window.inkdown.writeFile(target, content, expected)
+        if (!copy && state.tabs.includes(tab)) {
+          tab.filePath = target
+          tab.title = baseName(target)
+          tab.savedContent = snapshot
+          tab.mtimeMs = mtimeMs
+          void window.inkdown.watch(target)
+        }
+        if (choosingPath) pushRecent(target)
+        if (copy && noticeOwner(copy)) {
+          fileNotices.set(tab.id, { ...copy, text: t('file.copyWritten', { name: tab.title, path: target }) })
+        }
+        return true
+      })()
+      writingPaths.set(key, { tab, done })
+      try { return await done } finally { writingPaths.delete(key) }
     }
-    // 显式判空，让类型收窄到 string
-    if (!target) return false
-    const finalPath: string = target
-    // 按设置的行尾符写盘（编辑器内部统一用 \n，仅在存盘时转换）
-    const snapshot = tab.content
-    const content = settings.lineEnding === 'crlf'
-      ? snapshot.replace(/\r?\n/g, '\r\n') : snapshot.replace(/\r\n/g, '\n')
-    const expected = tab.filePath && pathKey(tab.filePath) === pathKey(finalPath) ? tab.savedContent : undefined
-    const { mtimeMs } = await window.inkdown.writeFile(finalPath, content, expected)
-    tab.filePath = finalPath
-    tab.title = baseName(finalPath)
-    tab.savedContent = snapshot
-    tab.mtimeMs = mtimeMs
-    void window.inkdown.watch(finalPath)
-    return true
+    return false
+  }
+
+  async function readFileComparison(notice: FileNotice): Promise<FileComparison | null> {
+    if (!noticeOwner(notice) || busyNotices.has(notice)) return null
+    busyNotices.add(notice)
+    try {
+      const disk = await window.inkdown.readFile(notice.filePath)
+      const tab = noticeOwner(notice)
+      if (!disk || !tab) return null
+      // Include input received while the file was being read.
+      flushActiveEdits(tab)
+      return { notice, currentText: tab.content, diskText: disk.content }
+    } catch (error) {
+      const tab = noticeOwner(notice)
+      if (tab) fileNotices.set(tab.id, { ...notice, text: t('file.compareFailed', { name: tab.title, error: String(error) }) })
+      return null
+    } finally {
+      busyNotices.delete(notice)
+    }
+  }
+
+  async function resolveFileNotice(notice: FileNotice, action: 'reload' | 'copy', refreshEditor: () => void): Promise<void> {
+    const tab = noticeOwner(notice)
+    if (!tab || busyNotices.has(notice)) return
+    busyNotices.add(notice)
+    try {
+      flushActiveEdits(tab)
+      const { content, savedContent, mtimeMs } = tab
+      const unchanged = () => {
+        flushActiveEdits(tab)
+        return !!noticeOwner(notice) && tab.content === content && tab.savedContent === savedContent && tab.mtimeMs === mtimeMs
+      }
+      await withTabIO(tab, async () => {
+        if (!noticeOwner(notice)) return false
+        if (action === 'copy') return writeTab(tab, true, notice)
+        if (!unchanged()) return false
+        if (isDirty(tab)) {
+          const answer = await window.inkdown.messageBox(t('notice.reloadDirty'), notice.filePath,
+            [t('notice.reload'), t('dialog.cancel')])
+          if (answer !== 0 || !unchanged()) return false
+        }
+        const file = await window.inkdown.readFile(notice.filePath)
+        if (!file || !unchanged()) return false
+        tab.content = file.content.replace(/\r\n/g, '\n')
+        tab.savedContent = tab.content
+        tab.mtimeMs = file.mtimeMs
+        if (tab.id === state.activeId) refreshEditor()
+        dismissFileNotice(notice)
+        return true
+      })
+    } catch (error) {
+      if (noticeOwner(notice)) {
+        const key = action === 'copy' ? 'notice.saveFailed' : 'file.reloadFailed'
+        fileNotices.set(tab.id, { ...notice, text: t(key, { name: tab.title, error: String(error) }) })
+      }
+    } finally {
+      busyNotices.delete(notice)
+    }
   }
 
   async function saveAll(): Promise<boolean> {
@@ -211,7 +379,9 @@ export function useFile() {
     const moving = (async () => {
       await Promise.all(previous)
       await window.inkdown.rename(oldPath, newPath)
+      updateRecentPath(oldPath, newPath)
       for (const tab of affected) {
+        if (!belongsTo(tab.filePath, oldPath)) continue
         const oldFile = tab.filePath!
         tab.filePath = newPath + oldFile.slice(oldPath.length)
         tab.title = baseName(tab.filePath)
@@ -230,11 +400,13 @@ export function useFile() {
     for (const tab of affected) if (!(await confirmClose(tab))) return false
     await Promise.all(affected.map((tab) => pendingSaves.get(tab)))
     await window.inkdown.remove(target)
+    updateRecentPath(target)
     for (const tab of affected) closeTab(tab.id)
     return true
   }
 
-  return { openPath, restoreSessionFiles, restoreMoreTabs, openDialog, saveTab, saveAll, confirmClose, openFolder, refreshWorkspace, renamePath, removePath }
+  return { fileNotices, latestFileNotice, busyNotices, readFileComparison, externalChange, dismissFileNotice, pruneFileNotices, resolveFileNotice,
+    openPath, restoreSessionFiles, restoreMoreTabs, openDialog, saveTab, saveAll, confirmClose, openFolder, refreshWorkspace, renamePath, removePath }
 }
 
 export function baseName(p: string): string {
@@ -254,6 +426,7 @@ function createTabFromFile(filePath: string, content: string, mtimeMs: number): 
     cursor: null,
     scrollTop: 0,
     readingMode: settings.openInReadingMode,
-    readingHistory: []
+    readingHistory: [],
+    readingFuture: []
   }
 }

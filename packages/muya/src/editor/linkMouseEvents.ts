@@ -167,7 +167,7 @@ export function attachLinkMouseHandlers(muya: Muya): void {
             // a plain `<a>` (no `mu-raw-html` wrapper), so it is not matched by
             // LINK_SELECTOR. Emit the jump for it directly.
             const previewAnchor = event.target.closest<HTMLAnchorElement>(
-                `.${CLASS_NAMES.MU_HTML_PREVIEW} a[href]`,
+                `.${CLASS_NAMES.MU_HTML_PREVIEW} a[href], a.${CLASS_NAMES.MU_NO_TEXT_LINK}[href]`,
             );
             const previewHref = previewAnchor?.getAttribute('href');
             if (previewAnchor && previewHref) {

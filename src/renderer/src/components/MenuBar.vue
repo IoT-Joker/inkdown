@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { executeCommand, shortcutFor } from '../composables/useCommands'
 import { useI18n } from '../composables/useI18n'
-import { state, settings, recentFiles } from '../store'
+import { state, settings, recentFiles, removeRecent } from '../store'
 
 /**
  * 应用内菜单栏。
@@ -44,6 +44,7 @@ const menus = computed<MenuGroup[]>(() => [
       { labelKey: 'menu.file.save', command: 'file:save' },
       { labelKey: 'menu.file.saveAs', command: 'file:saveAs' },
       { labelKey: 'menu.file.closeTab', command: 'file:closeTab' },
+      { labelKey: 'menu.file.reopenClosed', command: 'file:reopenClosed' },
       { labelKey: '', separator: true },
       { labelKey: 'menu.file.exportHtml', command: 'file:exportHtml' },
       { labelKey: 'menu.file.exportPdf', command: 'file:exportPdf' },
@@ -154,6 +155,9 @@ const menus = computed<MenuGroup[]>(() => [
 ])
 
 const openIndex = ref(-1)
+const tabIndex = ref(0)
+const recentOpen = ref(false)
+const recentStyle = ref({ left: '', top: '', width: '', maxHeight: '' })
 const menuRef = ref<HTMLElement | null>(null)
 const updatePending = ref(false)
 const updateCheckingPending = ref(false)
@@ -187,6 +191,7 @@ const updateBusy = computed(
 
 async function runUpdateAction(action: 'check' | 'apply' = 'check'): Promise<void> {
   if (updateBusy.value) return
+  if (action === 'apply') menuRef.value?.querySelector<HTMLButtonElement>('.menu-update-check')?.focus()
   updatePending.value = true
   updateCheckingPending.value = action === 'check'
   updateActionError.value = ''
@@ -207,17 +212,93 @@ async function runUpdateAction(action: 'check' | 'apply' = 'check'): Promise<voi
   }
 }
 
-function toggle(index: number): void {
-  openIndex.value = openIndex.value === index ? -1 : index
+function focusLabel(index: number): void {
+  menuRef.value?.querySelectorAll<HTMLButtonElement>('.menu-label')[index]?.focus()
+}
+
+function panelItems(panel: Element): HTMLElement[] {
+  return Array.from(panel.querySelectorAll<HTMLElement>('[role^="menuitem"]'))
+    .filter(item => item.closest('.menu-panel') === panel && item.getAttribute('aria-disabled') !== 'true')
+}
+
+function focusPanel(selector: string, last = false): void {
+  void nextTick(() => {
+    const panel = menuRef.value?.querySelector<HTMLElement>(selector)
+    if (!panel) return
+    const items = panelItems(panel)
+    const item = items[last ? items.length - 1 : 0] ?? panel
+    item.focus()
+  })
+}
+
+function openGroup(index: number): void {
+  recentOpen.value = false
+  openIndex.value = index
+  focusLabel(index)
+}
+
+function toggle(index: number, keyboard: boolean): void {
+  if (openIndex.value === index && !keyboard) {
+    close()
+    return
+  }
+  openGroup(index)
+  if (keyboard) focusPanel('.menu-root.open > .menu-panel')
 }
 
 /** 悬停时切换到相邻菜单（符合桌面应用习惯）。 */
 function hover(index: number): void {
-  if (openIndex.value !== -1) openIndex.value = index
+  if (openIndex.value !== -1 && openIndex.value !== index) openGroup(index)
 }
 
 function close(): void {
+  recentOpen.value = false
   openIndex.value = -1
+}
+
+function positionRecent(): void {
+  if (!recentOpen.value) return
+  const trigger = menuRef.value?.querySelector('.menu-sub-trigger')
+  if (!trigger) return
+  const rect = trigger.getBoundingClientRect()
+  const margin = 4
+  const rightSpace = window.innerWidth - rect.right - margin
+  const leftSpace = rect.left - margin
+  const preferredWidth = 320
+  const flip = rightSpace < preferredWidth && leftSpace > rightSpace
+  const width = Math.min(preferredWidth, window.innerWidth - 2 * margin, Math.max(144, flip ? leftSpace : rightSpace))
+  const left = Math.max(margin, Math.min(flip ? rect.left - width : rect.right, window.innerWidth - margin - width))
+  const top = Math.max(margin, Math.min(rect.top - margin, window.innerHeight - 96))
+  recentStyle.value = {
+    left: left + 'px', top: top + 'px', width: width + 'px',
+    maxHeight: window.innerHeight - margin - top + 'px'
+  }
+}
+
+function openRecent(focus = false): void {
+  recentOpen.value = true
+  positionRecent()
+  if (focus) focusPanel('.menu-sub-panel')
+}
+
+function closeRecent(restoreFocus: boolean): void {
+  if (!recentOpen.value) return
+  if (restoreFocus || document.activeElement?.closest('.menu-sub-panel')) {
+    menuRef.value?.querySelector<HTMLButtonElement>('.menu-sub-trigger')?.focus()
+  }
+  recentOpen.value = false
+}
+
+function deleteRecent(path: string): void {
+  // Keep focus on the same action in the next surviving row.
+  const rows = menuRef.value?.querySelectorAll('.recent-row')
+  const index = recentFiles.value.indexOf(path)
+  const neighbor = rows?.[index + 1] ?? rows?.[index - 1]
+  const selector = document.activeElement?.matches('.recent-remove') ? '.recent-remove' : '.menu-item'
+  const next = neighbor?.querySelector<HTMLButtonElement>(selector)
+  if (next) next.focus()
+  else menuRef.value?.querySelector<HTMLButtonElement>('.menu-sub-trigger')?.focus()
+  removeRecent(path)
 }
 
 async function run(item: MenuItem): Promise<void> {
@@ -233,6 +314,17 @@ function recentName(p: string): string {
   return parts[parts.length - 1] || p
 }
 
+const duplicateRecentNames = computed(() => {
+  const seen = new Set<string>()
+  const duplicates = new Set<string>()
+  for (const path of recentFiles.value) {
+    const name = recentName(path).toLowerCase()
+    if (seen.has(name)) duplicates.add(name)
+    seen.add(name)
+  }
+  return duplicates
+})
+
 /** Show the currently effective shortcut, including user overrides. */
 function accelerator(item: MenuItem): string {
   return item.command ? shortcutFor(item.command).replace(/CmdOrCtrl/g, 'Ctrl').replace(/Cmd/g, 'Win') : ''
@@ -244,55 +336,126 @@ function onGlobalPointerDown(e: PointerEvent): void {
   if (el && !el.contains(e.target as Node)) close()
 }
 
-function onKeydown(e: KeyboardEvent): void {
-  if (e.key === 'Escape') close()
+function navigationIndex(key: string, current: number, count: number): number {
+  if (key === 'Home') return 0
+  if (key === 'End') return count - 1
+  const step = key === 'ArrowLeft' || key === 'ArrowUp' ? -1 : 1
+  return (current + step + count) % count
 }
 
-// 点击别处或按 Esc 关闭菜单
-if (typeof window !== 'undefined') {
-  nextTick(() => {
-    window.addEventListener('pointerdown', onGlobalPointerDown)
-    window.addEventListener('keydown', onKeydown)
-  })
+function onKeydown(e: KeyboardEvent, index: number): void {
+  if (e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return
+  const target = e.target as HTMLElement
+  const panel = target.closest('.menu-panel')
+  const inRecent = panel?.classList.contains('menu-sub-panel')
+  const key = e.key
+  if (key === 'Tab') {
+    if (openIndex.value !== -1) {
+      focusLabel(index)
+      close()
+    }
+    return // The browser handles both Tab directions from the single menu-bar tab stop.
+  }
+  if (e.shiftKey) return
+  if (key === 'Escape' && openIndex.value !== -1) {
+    if (recentOpen.value) closeRecent(true)
+    else {
+      focusLabel(index)
+      close()
+    }
+  } else if (key === 'ArrowLeft' && (inRecent || (recentOpen.value && target.matches('.menu-sub-trigger')))) {
+    closeRecent(true)
+  } else if (key === 'ArrowRight' && target.matches('.menu-sub-trigger')) {
+    openRecent(true)
+  } else if (key === 'ArrowLeft' || key === 'ArrowRight' || (!panel && (key === 'Home' || key === 'End'))) {
+    const next = navigationIndex(key, index, menus.value.length)
+    if (openIndex.value === -1) focusLabel(next)
+    else {
+      openGroup(next)
+      if (panel) focusPanel('.menu-root.open > .menu-panel')
+    }
+  } else if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
+    if (!panel) {
+      openGroup(index)
+      focusPanel('.menu-root.open > .menu-panel', key === 'ArrowUp')
+    } else {
+      if (!inRecent) closeRecent(false)
+      const items = panelItems(panel)
+      if (items.length) items[navigationIndex(key, items.indexOf(target), items.length)].focus()
+    }
+  } else {
+    return // Enter and Space use the native button click.
+  }
+  e.preventDefault()
+  e.stopPropagation()
 }
+
+function onFocusOut(e: FocusEvent): void {
+  if (e.relatedTarget && !menuRef.value?.contains(e.relatedTarget as Node)) close()
+}
+
+onMounted(() => {
+  window.addEventListener('pointerdown', onGlobalPointerDown)
+  window.addEventListener('resize', positionRecent)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('pointerdown', onGlobalPointerDown)
+  window.removeEventListener('resize', positionRecent)
+})
 
 defineExpose({ close })
 </script>
 
 <template>
-  <div ref="menuRef" class="menu-bar">
+  <div ref="menuRef" class="menu-bar" role="menubar" :aria-label="t('app.name')" @focusout="onFocusOut">
     <div
       v-for="(group, index) in menus"
       :key="group.labelKey"
       class="menu-root"
+      role="none"
       :class="{ open: openIndex === index }"
+      @keydown="onKeydown($event, index)"
     >
-      <button class="menu-label" @click="toggle(index)" @mouseenter="hover(index)">
+      <button class="menu-label" type="button" role="menuitem" aria-haspopup="menu"
+        :aria-expanded="openIndex === index" :tabindex="tabIndex === index ? 0 : -1"
+        @focus="tabIndex = index" @click="toggle(index, $event.isTrusted && $event.detail === 0)" @mouseenter="hover(index)">
         {{ t(group.labelKey) }}
       </button>
-      <div v-if="openIndex === index" class="menu-panel" @click.stop>
+      <div v-if="openIndex === index" class="menu-panel" role="menu" :aria-label="t(group.labelKey)"
+        @scroll.self="positionRecent" @click.stop>
         <template v-for="(item, i) in group.items" :key="i">
-          <div v-if="item.separator" class="menu-sep" />
+          <div v-if="item.separator" class="menu-sep" role="separator" />
           <!-- 最近打开子菜单 -->
-          <div v-else-if="item.submenu === 'recent'" class="menu-sub">
-            <div class="menu-item menu-sub-trigger">
+          <div v-else-if="item.submenu === 'recent'" class="menu-sub" role="none"
+            @mouseenter="openRecent()" @mouseleave="closeRecent(false)">
+            <button type="button" class="menu-item menu-sub-trigger" role="menuitem" tabindex="-1"
+              aria-haspopup="menu" :aria-expanded="recentOpen" @click="openRecent(true)">
+              <span class="menu-check" aria-hidden="true" />
               <span class="menu-item-label">{{ t('menu.file.recent') }}</span>
-              <span class="menu-item-accel">›</span>
-            </div>
-            <div class="menu-panel menu-sub-panel">
+              <span class="menu-item-accel" aria-hidden="true">›</span>
+            </button>
+            <div v-if="recentOpen" class="menu-panel menu-sub-panel" role="menu" tabindex="-1"
+              :aria-label="t('menu.file.recent')" :style="recentStyle">
               <p v-if="!recentFiles.length" class="menu-empty">{{ t('menu.file.recentEmpty') }}</p>
               <template v-else>
-                <button
-                  v-for="p in recentFiles"
-                  :key="p"
-                  class="menu-item"
-                  :title="p"
-                  @click="run({ labelKey: '', command: 'file:openRecent', payload: p })"
-                >
-                  <span class="menu-item-label">{{ recentName(p) }}</span>
-                </button>
-                <div class="menu-sep" />
-                <button class="menu-item" @click="run({ labelKey: '', command: 'file:clearRecent' })">
+                <div v-for="p in recentFiles" :key="p" class="recent-row" role="none"
+                  @keydown.delete.exact.stop.prevent="deleteRecent(p)">
+                  <button
+                    class="menu-item"
+                    role="menuitem" tabindex="-1"
+                    :title="p"
+                    @click="run({ labelKey: '', command: 'file:openRecent', payload: p })"
+                  >
+                    <span class="menu-item-label recent-label">
+                      {{ recentName(p) }}
+                      <small v-if="duplicateRecentNames.has(recentName(p).toLowerCase())">{{ p.slice(0, p.length - recentName(p).length) }}</small>
+                    </span>
+                  </button>
+                  <button class="menu-item recent-remove" role="menuitem" tabindex="-1" :title="t('file.removeRecent', { path: p })"
+                    :aria-label="t('file.removeRecent', { path: p })" @click.stop="deleteRecent(p)">×</button>
+                </div>
+                <div class="menu-sep" role="separator" />
+                <button class="menu-item" role="menuitem" tabindex="-1" @click="run({ labelKey: '', command: 'file:clearRecent' })">
                   <span class="menu-item-label">{{ t('menu.file.clearRecent') }}</span>
                 </button>
               </template>
@@ -302,7 +465,7 @@ defineExpose({ close })
             <div class="menu-update-row" :class="`phase-${state.updateStatus.phase}`">
               <button
                 class="menu-item menu-update-check"
-                :disabled="updateBusy"
+                role="menuitem" tabindex="-1" :aria-disabled="updateBusy"
                 :aria-busy="updateBusy"
                 @click="runUpdateAction('check')"
               >
@@ -316,7 +479,7 @@ defineExpose({ close })
               <button
                 v-if="state.updateStatus.phase === 'available' || state.updateStatus.phase === 'ready'"
                 class="menu-update-action"
-                :disabled="updateBusy"
+                role="menuitem" tabindex="-1" :aria-disabled="updateBusy"
                 :aria-label="t(state.updateStatus.phase === 'available' ? 'update.download' : 'update.restart')"
                 :title="t(state.updateStatus.phase === 'available' ? 'update.download' : 'update.restart')"
                 @click.stop="runUpdateAction('apply')"
@@ -340,7 +503,8 @@ defineExpose({ close })
             </div>
             <p v-if="updateMessage" class="menu-update-message" role="status">{{ updateMessage }}</p>
           </div>
-          <button v-else class="menu-item" @click="run(item)">
+          <button v-else class="menu-item" :role="item.checked === undefined ? 'menuitem' : 'menuitemradio'"
+            :aria-checked="item.checked" tabindex="-1" @click="run(item)">
             <span class="menu-check">{{ item.checked ? '✓' : '' }}</span>
             <span class="menu-item-label">{{ t(item.labelKey) }}</span>
             <span v-if="accelerator(item)" class="menu-item-accel">{{ accelerator(item) }}</span>
@@ -386,14 +550,16 @@ defineExpose({ close })
   top: 100%;
   left: 0;
   min-width: 230px;
-  padding: 4px;
+  padding: 5px;
   border: 1px solid var(--ty-border);
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--ty-bg);
   /* Keep the menu surface crisp; a huge blurred shadow becomes expensive
      while the editor below is repainting during scroll. */
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
-  contain: layout;
+  box-shadow: var(--float-shadow);
+  max-height: calc(100vh - 34px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   z-index: 40;
 }
 .menu-item {
@@ -401,7 +567,8 @@ defineExpose({ close })
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 5px 10px;
+  min-height: 28px;
+  padding: 4px 10px;
   border: 0;
   border-radius: 4px;
   background: transparent;
@@ -411,8 +578,9 @@ defineExpose({ close })
   cursor: pointer;
 }
 .menu-item:hover,
-.menu-item:focus-visible {
-  background: var(--ty-hover);
+.menu-item:focus-visible,
+.menu-sub-trigger[aria-expanded="true"] {
+  background: var(--ty-active);
 }
 .menu-bar button:focus-visible {
   outline: 2px solid var(--ty-accent);
@@ -428,6 +596,11 @@ defineExpose({ close })
   flex: 1;
   white-space: nowrap;
 }
+.recent-row { display: flex; }
+.recent-row > .menu-item:first-child { min-width: 0; }
+.recent-remove { width: 32px; flex: none; justify-content: center; color: var(--ty-muted); font-size: 15px; }
+.recent-label { overflow: hidden; text-overflow: ellipsis; max-width: min(320px, 42vw); }
+.recent-label small { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--ty-muted); }
 .menu-item-accel {
   flex: none;
   color: var(--ty-muted);
@@ -439,23 +612,11 @@ defineExpose({ close })
   color: var(--ty-muted);
   font-size: 12px;
 }
-/* 最近打开的子菜单：默认收起，悬停展开 */
-.menu-sub {
-  position: relative;
-}
+/* Fixed positioning lets the flyout cross the scrollable File panel's edge. */
 .menu-sub-panel {
-  display: none;
-  top: -5px;
-  left: 100%;
-  max-height: 60vh;
-  overflow-y: auto;
-}
-.menu-sub:hover > .menu-sub-panel,
-.menu-sub:focus-within > .menu-sub-panel {
-  display: block;
-}
-.menu-sub-trigger {
-  cursor: default;
+  position: fixed;
+  min-width: 0;
+  overflow-x: hidden;
 }
 .menu-sep {
   height: 1px;
@@ -477,10 +638,10 @@ defineExpose({ close })
   flex: 1;
   min-width: 0;
 }
-.menu-update-check:disabled {
+.menu-update-check[aria-disabled="true"] {
   cursor: default;
 }
-.menu-update-check:disabled:hover {
+.menu-update-check[aria-disabled="true"]:hover {
   background: transparent;
 }
 .menu-update-state {
@@ -510,15 +671,10 @@ defineExpose({ close })
   color: var(--ty-accent);
   cursor: pointer;
 }
-.menu-update-action:hover:not(:disabled) {
+.menu-update-action:hover:not([aria-disabled="true"]) {
   background: var(--ty-active);
 }
-.menu-update-check:focus-visible,
-.menu-update-action:focus-visible {
-  outline: 1px solid var(--ty-accent);
-  outline-offset: -2px;
-}
-.menu-update-action:disabled {
+.menu-update-action[aria-disabled="true"] {
   cursor: default;
   opacity: 0.6;
 }

@@ -31,7 +31,7 @@ export default function autoLink(
     const hyperlink = isLink ? href : `mailto:${email}`;
 
     return [
-        h(`span.${className}`, startMarker),
+        h(`span.mu-link-marker.${className}`, startMarker),
         h(
             `a.${CLASS_NAMES.MU_INLINE_RULE}.${CLASS_NAMES.MU_AUTO_LINK}`,
             {
@@ -50,6 +50,6 @@ export default function autoLink(
             },
             content,
         ),
-        h(`span.${className}`, endMarker),
+        h(`span.mu-link-marker.${className}`, endMarker),
     ];
 }

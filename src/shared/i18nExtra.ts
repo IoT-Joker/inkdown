@@ -15,6 +15,7 @@ import { DICTS, type Dict, type LocaleCode } from './i18n'
 
 const folderSearch: Record<LocaleCode, Dict> = {
   'zh-CN': {
+    'sidebar.currentFile': '当前文件',
     'search.folder': '在文件夹中查找',
     'search.folderPlaceholder': '在打开的文件夹中搜索…',
     'search.folderScope': '搜索范围：{path}',
@@ -29,6 +30,7 @@ const folderSearch: Record<LocaleCode, Dict> = {
     'search.folderRegexp': '正则'
   },
   en: {
+    'sidebar.currentFile': 'Current file',
     'search.folder': 'Find in Folder',
     'search.folderPlaceholder': 'Search in the opened folder…',
     'search.folderScope': 'Scope: {path}',
@@ -77,6 +79,11 @@ const splitView: Record<LocaleCode, Dict> = {
 
 const contextMenu: Record<LocaleCode, Dict> = {
   'zh-CN': {
+    'tableCopy.cell': '复制单元格值',
+    'tableCopy.excel': '复制整表到 Excel',
+    'tableCopy.copiedCell': '已复制单元格值',
+    'tableCopy.copiedTable': '已复制整表，可粘贴到 Excel',
+    'tableCopy.failed': '复制失败，请重试。',
     'ctx.copyMarkdown': '复制为 Markdown',
     'ctx.copyHtml': '复制为 HTML',
     'ctx.pastePlain': '粘贴为纯文本',
@@ -89,6 +96,11 @@ const contextMenu: Record<LocaleCode, Dict> = {
     'ctx.find': '查找…'
   },
   en: {
+    'tableCopy.cell': 'Copy cell value',
+    'tableCopy.excel': 'Copy entire table to Excel',
+    'tableCopy.copiedCell': 'Cell value copied',
+    'tableCopy.copiedTable': 'Table copied. Ready to paste into Excel.',
+    'tableCopy.failed': 'Could not copy. Please try again.',
     'ctx.copyMarkdown': 'Copy as Markdown',
     'ctx.copyHtml': 'Copy as HTML',
     'ctx.pastePlain': 'Paste as Plain Text',
@@ -275,6 +287,16 @@ const orbDict: Record<LocaleCode, Dict> = {
 
 const fileSafety: Record<LocaleCode, Dict> = {
   'zh-CN': {
+    'file.saveCopy': '另存副本…',
+    'file.destinationInUse': '目标文件已由标签打开或正在写入',
+    'file.switchToTab': '切到该标签',
+    'file.chooseName': '换个文件名',
+    'file.copyWritten': '已将「{name}」的副本保存至 {path}。可继续从磁盘重新载入原文档。',
+    'file.compare': '查看差异',
+    'file.comparing': '正在读取…',
+    'file.compareFailed': '无法比较「{name}」。{error}',
+    'file.reloadFailed': '无法重新载入「{name}」。{error}',
+    'file.removeRecent': '从最近记录移除 {path}',
     'notice.saveFailed': '未能保存「{name}」：{error}',
     'notice.saveConflict': '文件已被其他程序修改，请先重新加载或另存为，避免覆盖外部改动。',
     'notice.recoveredDrafts': '已恢复 {count} 份未保存草稿，请确认后保存。',
@@ -289,6 +311,16 @@ const fileSafety: Record<LocaleCode, Dict> = {
     'pref.orbAnimations': '圆盘展开动画'
   },
   en: {
+    'file.saveCopy': 'Save a Copy…',
+    'file.destinationInUse': 'A tab already has this destination open or is writing to it',
+    'file.switchToTab': 'Switch to Tab',
+    'file.chooseName': 'Choose Another Name',
+    'file.copyWritten': 'Saved a copy of “{name}” to {path}. You can now reload the original from disk.',
+    'file.compare': 'View changes',
+    'file.comparing': 'Reading…',
+    'file.compareFailed': 'Could not compare “{name}”. {error}',
+    'file.reloadFailed': 'Could not reload “{name}”. {error}',
+    'file.removeRecent': 'Remove {path} from Recent Files',
     'notice.saveFailed': 'Could not save "{name}": {error}',
     'notice.saveConflict': 'The file changed outside Inkdown. Reload it or save a copy before overwriting external changes.',
     'notice.recoveredDrafts': 'Recovered {count} unsaved drafts. Review and save them.',
@@ -324,8 +356,8 @@ const inlineUpdate: Record<LocaleCode, Dict> = {
 }
 
 const reading: Record<LocaleCode, Dict> = {
-  'zh-CN': { 'reading.linkUnavailable': '无法打开此文档链接。', 'reading.back': '返回', 'reading.copy': '复制选中文字', 'reading.copyCode': '复制代码', 'reading.codeCopied': '代码已复制', 'reading.copyCodeFailed': '复制代码失败', 'reading.selectAll': '全选正文', 'reading.notice': '阅读模式不可修改文档，请切换到源码或源码预览编辑。' },
-  en: { 'reading.linkUnavailable': 'This document link could not be opened.', 'reading.back': 'Back', 'reading.copy': 'Copy selected text', 'reading.copyCode': 'Copy code', 'reading.codeCopied': 'Code copied', 'reading.copyCodeFailed': 'Could not copy code', 'reading.selectAll': 'Select all text', 'reading.notice': 'Reading mode protects the document. Switch to Source or Split preview to edit.' }
+  'zh-CN': { 'reading.linkUnavailable': '无法打开此文档链接。', 'reading.back': '返回', 'reading.copy': '复制选中文字', 'reading.copyCode': '复制代码', 'reading.codeCopied': '代码已复制', 'reading.copyCodeFailed': '复制代码失败', 'reading.selectAll': '全选正文', 'reading.notice': '当前为只读。点状态栏的「编辑」即可修改正文。' },
+  en: { 'reading.linkUnavailable': 'This document link could not be opened.', 'reading.back': 'Back', 'reading.copy': 'Copy selected text', 'reading.copyCode': 'Copy code', 'reading.codeCopied': 'Code copied', 'reading.copyCodeFailed': 'Could not copy code', 'reading.selectAll': 'Select all text', 'reading.notice': 'This document is read only. Select Edit in the status bar to make changes.' }
 }
 
 const printDict: Record<LocaleCode, Dict> = {
@@ -336,6 +368,13 @@ const printDict: Record<LocaleCode, Dict> = {
     'file.largeContinue': '仍然打开',
     'file.largeCancel': '取消',
     'tab.documents': '打开的文档',
+    'tab.pathMenu': '文档标签菜单',
+    'tab.copyPath': '复制文件路径',
+    'tab.pathCopied': '路径已复制',
+    'tab.copyPathFailed': '无法复制文件路径，请重试。',
+    'tab.revealFailed': '无法在资源管理器中显示该文件。',
+    'tab.pathMissing': '文件已移动或删除。原路径为 {path}',
+    'tab.saveFirst': '先保存文档…',
     'session.restoreMore': '继续恢复（剩余 {count}）',
     'file.openFailed': '无法打开 {name}。{error}',
     'pref.openInReadingMode': '打开文档时进入阅读模式',
@@ -349,6 +388,13 @@ const printDict: Record<LocaleCode, Dict> = {
     'file.largeContinue': 'Open anyway',
     'file.largeCancel': 'Cancel',
     'tab.documents': 'Open documents',
+    'tab.pathMenu': 'Document tab menu',
+    'tab.copyPath': 'Copy file path',
+    'tab.pathCopied': 'Path copied',
+    'tab.copyPathFailed': 'Could not copy the file path. Try again.',
+    'tab.revealFailed': 'Could not reveal the file in File Explorer.',
+    'tab.pathMissing': 'The file was moved or deleted from {path}.',
+    'tab.saveFirst': 'Save document first…',
     'session.restoreMore': 'Restore more ({count} left)',
     'file.openFailed': 'Could not open {name}. {error}',
     'pref.openInReadingMode': 'Open documents in reading mode',

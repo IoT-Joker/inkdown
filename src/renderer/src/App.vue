@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import EditorHost from './components/EditorHost.vue'
 import MenuBar from './components/MenuBar.vue'
 import SideBar from './components/SideBar.vue'
@@ -20,12 +20,29 @@ import {
   persistShortcutOverrides,
   registerGlobalCommands
 } from './composables/useCommands'
-import { useFile, pathKey } from './composables/useFile'
+import { useFile, pathKey, type FileComparison, type FileNotice } from './composables/useFile'
 import { useI18n, initLocale } from './composables/useI18n'
 import { loadSettings, loadRecent, loadSession, persistSession, settings, state, getActiveTab, isDirty, createTab, hasUnsavedTabs, tabLabel } from './store'
 import { restoreRecovery, persistRecovery, finishRecovery } from './store/recovery'
 
-const { openPath, restoreSessionFiles, refreshWorkspace, saveTab, saveAll, openFolder } = useFile()
+const FileDiffDialog = defineAsyncComponent(() => import('./components/FileDiffDialog.vue'))
+const { openPath, restoreSessionFiles, refreshWorkspace, saveTab, saveAll, openFolder,
+  fileNotices, latestFileNotice, busyNotices, readFileComparison, externalChange, dismissFileNotice, pruneFileNotices, resolveFileNotice } = useFile()
+const fileNotice = computed(latestFileNotice)
+const visibleNotice = computed(() => fileNotice.value ?? state.notice)
+const comparison = shallowRef<FileComparison | null>(null)
+const comparing = shallowRef<FileNotice | null>(null)
+const compareButton = ref<HTMLButtonElement | null>(null)
+let comparisonRequest = 0
+const comparedNotice = computed(() => {
+  const previous = comparison.value?.notice
+  if (!previous) return
+  const latest = fileNotices.get(previous.tabId)
+  return latest?.filePath === previous.filePath ? latest : undefined
+})
+watch(comparedNotice, latest => {
+  if (!latest && comparison.value) closeComparison()
+})
 const editorRef = ref<InstanceType<typeof EditorHost> | null>(null)
 const { t } = useI18n()
 
@@ -47,6 +64,7 @@ watch(
 )
 
 watch(() => state.tabs.map((tab) => tab.filePath), (paths, previous = []) => {
+  pruneFileNotices()
   for (const path of previous) if (path && !paths.includes(path)) void window.inkdown.unwatch(path)
 })
 
@@ -89,6 +107,7 @@ watch(
 )
 
 function onMenuCommand(id: string): void {
+  if (comparison.value) return
   void executeCommand(id)
 }
 
@@ -159,13 +178,11 @@ onMounted(async () => {
     persistSession,
     persistRecovery,
     loadSession,
-    clearNotice: () => {
-      state.notice = null
-    }
+    clearNotice: dismissNotice
   }
   // notice 需要实时反映 state，用 getter 代理（不能与上面的字面量属性重名）
   Object.defineProperty((window as unknown as Record<string, unknown>).__inkdownApp, 'notice', {
-    get: () => state.notice
+    get: () => visibleNotice.value
   })
   ;(window as unknown as Record<string, unknown>).__inkdownQuit = () => executeCommand('file:quit')
 
@@ -183,15 +200,7 @@ onMounted(async () => {
 
   // 外部修改文件时给出非阻塞提示（不再用模态对话框打断写作）。
   // 主进程已过滤掉应用自身的写盘动作，这里只负责提示。
-  const offFs = window.inkdown.onFileChanged((filePath: string) => {
-    const tab = state.tabs.find((t) => t.filePath === filePath)
-    if (!tab) return
-    state.notice = {
-      text: t('notice.externalChange', { name: tab.title }),
-      action: 'reload',
-      filePath
-    }
-  })
+  const offFs = window.inkdown.onFileChanged(externalChange)
 
   // 文件关联：双击 .md 时系统把路径作为启动参数传给主进程，
   // 主进程解析后由这里取用（不能读 window.process.argv —— 打包后渲染层是隔离的）
@@ -272,25 +281,39 @@ onMounted(async () => {
   })
 })
 
-/** 处理提示条上的操作。 */
-async function onNoticeAction(): Promise<void> {
-  const notice = state.notice
-  if (!notice) return
-  if (notice.action === 'reload' && notice.filePath) {
-    const tab = state.tabs.find((t) => t.filePath === notice.filePath)
-    if (tab) {
-      if (isDirty(tab)) {
-        const answer = await window.inkdown.messageBox(t('notice.reloadDirty'), tab.title, [t('notice.reload'), t('dialog.cancel')])
-        if (answer !== 0) return
-      }
-      const { content, mtimeMs } = await window.inkdown.readFile(notice.filePath)
-      tab.content = content.replace(/\r\n/g, '\n')
-      tab.savedContent = tab.content
-      tab.mtimeMs = mtimeMs
-      if (tab.id === state.activeId) editorRef.value?.reloadFromTab()
+function dismissNotice(): void {
+  if (fileNotice.value) dismissFileNotice(fileNotice.value)
+  else state.notice = null
+}
+
+function closeComparison(): void {
+  const owner = comparison.value?.notice.tabId
+  ++comparisonRequest
+  comparison.value = null
+  comparing.value = null
+  // A newer notification may have replaced the button that opened the dialog.
+  void nextTick(() => {
+    if (owner && fileNotice.value?.tabId === owner && document.activeElement === document.body) {
+      compareButton.value?.focus({ preventScroll: true })
     }
+  })
+}
+
+async function showComparison(notice?: FileNotice): Promise<void> {
+  if (!notice || busyNotices.has(notice)) return
+  const request = ++comparisonRequest
+  comparing.value = notice
+  try {
+    const snapshot = await readFileComparison(notice)
+    if (request === comparisonRequest) comparison.value = snapshot
+  } finally {
+    if (request === comparisonRequest) comparing.value = null
   }
-  state.notice = null
+}
+
+function onNoticeAction(action: 'reload' | 'copy'): void {
+  const notice = fileNotice.value
+  if (notice) void resolveFileNotice(notice, action, () => editorRef.value?.reloadFromTab())
 }
 
 /** 未保存改动时先询问，避免直接关窗丢内容。 */
@@ -322,12 +345,27 @@ async function tryQuit(): Promise<void> {
     <FindBar />
     <ExportPreviewDialog />
     <!-- 非阻塞提示条：告知外部改动等，不打断写作 -->
-    <div v-if="state.notice" class="notice-bar">
-      <span class="notice-text">{{ state.notice.text }}</span>
-      <button v-if="state.notice.action" class="ty-btn" @click="onNoticeAction">{{ t('notice.reload') }}</button>
-      <button class="ty-btn" @click="state.notice = null">{{ t('notice.ignore') }}</button>
+    <div v-if="visibleNotice" :key="fileNotice?.order" class="notice-bar">
+      <span class="notice-text" role="status" :title="fileNotice?.filePath || visibleNotice.text">{{ visibleNotice.text }}</span>
+      <div v-if="fileNotice" class="notice-actions">
+        <button ref="compareButton" class="ty-btn compare-file" :aria-busy="comparing === fileNotice"
+          :aria-disabled="busyNotices.has(fileNotice)" @click="showComparison(fileNotice)">
+          {{ t(comparing === fileNotice ? 'file.comparing' : 'file.compare') }}
+        </button>
+        <button class="ty-btn" :disabled="busyNotices.has(fileNotice)" @click="onNoticeAction('copy')">{{ t('file.saveCopy') }}</button>
+        <button class="ty-btn" :disabled="busyNotices.has(fileNotice)" @click="onNoticeAction('reload')">{{ t('notice.reload') }}</button>
+      </div>
+      <button class="notice-dismiss" :aria-label="t('notice.ignore')" :title="t('notice.ignore')" @click="dismissNotice">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path d="m4 4 8 8m0-8-8 8" />
+        </svg>
+      </button>
     </div>
     <StatusBar />
+    <FileDiffDialog v-if="comparison" :file-path="comparison.notice.filePath"
+      :current-text="comparison.currentText" :disk-text="comparison.diskText"
+      :stale="comparedNotice?.order !== comparison.notice.order" :refreshing="!!comparing"
+      @refresh="showComparison(comparedNotice)" @close="closeComparison" />
     <PreferencesDialog v-if="state.preferencesVisible" />
     <AboutDialog v-if="state.aboutVisible" />
     <ShortcutsDialog v-if="state.shortcutsVisible" />
@@ -361,21 +399,49 @@ async function tryQuit(): Promise<void> {
   background: var(--ty-hover);
 }
 .notice-bar {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 10px;
+  gap: 6px 12px;
   flex: none;
   padding: 6px 12px;
   border-top: 1px solid var(--ty-border);
-  background: var(--ty-active);
+  background: var(--ty-sidebar-bg);
   font-size: 12px;
   color: var(--ty-text);
 }
 .notice-text {
-  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.notice-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.notice-actions .ty-btn { min-height: 28px; }
+.notice-actions .compare-file {
+  color: var(--ty-accent);
+  background: var(--ty-active);
+  border-color: currentColor;
+  font-weight: 600;
+}
+.notice-dismiss {
+  grid-column: 3;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ty-muted);
+  cursor: pointer;
+}
+.notice-dismiss:hover { color: var(--ty-text); background: var(--ty-hover); }
+.notice-bar button:focus-visible { outline: 2px solid var(--ty-accent); outline-offset: 1px; }
+@media (max-width: 760px) {
+  .notice-bar { grid-template-columns: minmax(0, 1fr) auto; }
+  .notice-text { white-space: normal; overflow-wrap: anywhere; }
+  .notice-actions { grid-row: 2; grid-column: 1 / -1; }
+  .notice-dismiss { grid-row: 1; grid-column: 2; }
 }
 </style>

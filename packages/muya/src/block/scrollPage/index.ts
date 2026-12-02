@@ -40,6 +40,17 @@ export class ScrollPage extends Parent {
     private _blurFocus: IBlurFocus = { blur: null, focus: null };
     /** 分批渲染的轮次号；每次 updateState 递增，用于作废旧批次。 */
     private _renderGeneration = 0;
+    private _pausedBatch: (() => void) | null = null;
+    private _rendering = false;
+
+    get isRendering(): boolean { return this._rendering; }
+
+    resumeRendering(): void {
+        const batch = this._pausedBatch;
+        if (!batch) return;
+        this._pausedBatch = null;
+        setTimeout(batch, 0);
+    }
 
     static override blockName = 'scrollpage';
 
@@ -131,7 +142,9 @@ export class ScrollPage extends Parent {
         const { muya } = this;
         // A resize owns references into the old tree and cannot survive a rebuild (#5394).
         muya.eventCenter.emit('muya-transformer', { reference: null });
-        // Empty scrollPage dom
+        const generation = ++this._renderGeneration;
+        this._pausedBatch = null;
+        this._rendering = state.length > SYNC_RENDER_LIMIT;
         this.empty();
 
         // 只有明显偏大的文档才分批，避免给常规文档引入额外的事件循环调度
@@ -145,9 +158,6 @@ export class ScrollPage extends Parent {
             return;
         }
 
-        // 作废上一轮未完成的分批任务：它属于旧文档，继续 append 会污染新树
-        const generation = ++this._renderGeneration;
-
         const makeBatch = (from: number, to: number) =>
             state.slice(from, to).map((block) => ScrollPage.loadBlock(block.name).create(muya, block));
 
@@ -159,8 +169,12 @@ export class ScrollPage extends Parent {
             // 文档已被替换（generation 变化）或节点已脱离文档：立即停手，
             // 否则会把旧文档的块追加到新树/已废弃的树上。
             if (generation !== this._renderGeneration) return;
-            if (this.domNode && !this.domNode.isConnected) return;
+            if (this.domNode && !this.domNode.isConnected) {
+                this._pausedBatch = pump;
+                return;
+            }
             if (offset >= state.length) {
+                this._rendering = false;
                 muya.eventCenter.emit('muya-update-state-done', { total: state.length, batched: true });
                 return;
             }

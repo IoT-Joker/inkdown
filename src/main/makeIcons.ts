@@ -4,7 +4,7 @@
  * 用 Electron 自带的 Chromium 渲染，不引入额外依赖。
  * 用法：electron . （带 INKDOWN_MAKE_ICONS=1）
  */
-import { app, BrowserWindow } from 'electron'
+import { BrowserWindow } from 'electron'
 import { promises as fsp } from 'node:fs'
 import { join } from 'node:path'
 
@@ -79,7 +79,11 @@ export async function makeIcons(outDir: string): Promise<boolean> {
       await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html))
       await new Promise((r) => setTimeout(r, 120))
       const image = await win.webContents.capturePage({ x: 0, y: 0, width: size, height: size })
-      const data = image.toPNG()
+      // capturePage uses the monitor's scale factor. ICO entries require exact pixel dimensions.
+      const bitmap = image.getSize()
+      const data = bitmap.width === size && bitmap.height === size
+        ? image.toPNG({ scaleFactor: 1 })
+        : image.resize({ width: size, height: size, quality: 'best' }).toPNG({ scaleFactor: 1 })
       pngs.push({ size, data })
       await fsp.writeFile(join(outDir, `icon-${size}.png`), data)
       console.log(`[icon] 已生成 icon-${size}.png (${data.length} bytes)`)
@@ -92,9 +96,10 @@ export async function makeIcons(outDir: string): Promise<boolean> {
     )
 
     // Windows ICO
-    const ico = buildIco(pngs)
+    const windowsIcons = pngs.filter(({ size }) => size <= 256)
+    const ico = buildIco(windowsIcons)
     await fsp.writeFile(join(outDir, 'icon.ico'), ico)
-    console.log(`[icon] 已生成 icon.ico (${ico.length} bytes, ${pngs.length} 个尺寸)`)
+    console.log(`[icon] 已生成 icon.ico (${ico.length} bytes, ${windowsIcons.length} 个尺寸)`)
 
     console.log('[icon] PASS: 图标生成完成')
     return true

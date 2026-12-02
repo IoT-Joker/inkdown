@@ -1,6 +1,7 @@
+import { localLinkFileKind } from '../../../shared/localLink'
 import type { ReadingBookmark } from './readingPosition'
 
-export interface ReadingPosition { top: number; left: number; column?: number }
+export interface ReadingPosition { top: number; left: number; column?: number; tabId?: string }
 export interface ReadingHeading { slug: string; githubSlug: string }
 
 /** Normalize only the parser input; the tab retains its original byte snapshot. */
@@ -15,17 +16,30 @@ export function readingCopyText(selection: Pick<Selection, 'isCollapsed' | 'toSt
   return selection && !selection.isCollapsed ? selection.toString() : wholeDocument
 }
 
-export function readingLinkTarget(href: string, documentPath: string | null): { kind: 'fragment'; href: string } | { kind: 'external'; href: string } | { kind: 'document'; path: string; fragment: string } | null {
+type ReadingLinkTarget = { kind: 'fragment'; href: string } | { kind: 'external'; href: string }
+  | { kind: 'document' | 'source'; path: string; fragment: string }
+
+export function readingLinkTarget(href: string, documentPath: string | null): ReadingLinkTarget | null {
+  if (!href || href !== href.trim() || /[\x00-\x1f\x7f]/.test(href)) return null
   if (href.startsWith('#')) return { kind: 'fragment', href }
-  if (/^(https?:|mailto:)/i.test(href)) return { kind: 'external', href }
-  if (!documentPath && !/^file:/i.test(href)) return null
+  if (/^(?:https?:\/\/|mailto:)/i.test(href)) return { kind: 'external', href }
   try {
-    const base = documentPath ? 'file:///' + documentPath.replace(/\\/g,'/').split('/').map((part,index) => index === 0 && /^[a-z]:$/i.test(part) ? part : encodeURIComponent(part)).join('/') : undefined
-    const url = new URL(href,base)
-    if (url.protocol !== 'file:') return null
-    const file = decodeURIComponent(url.pathname).replace(/^\/([a-z]:\/)/i,'$1')
-    if (!/\.(md|markdown|mdown|mkd|mkdn|mdx|txt)$/i.test(file)) return null
-    return { kind: 'document', path: url.hostname ? `//${url.hostname}${file}` : file, fragment: url.hash }
+    // Marked escapes Windows separators in the split preview.
+    let value = href.replace(/\\|%5c/gi, '/')
+    if (/^\/\//.test(value)) return null
+    if (/^[a-z]:\//i.test(value)) value = 'file:///' + value
+    if (/^file:/i.test(value) && !/^file:\/\/\/(?!\/)/i.test(value)) return null
+    const doc = documentPath?.replace(/\\/g, '/')
+    let base: string | undefined
+    if (doc && !doc.startsWith('//')) {
+      const escaped = doc.split('/').map(encodeURIComponent).join('/').replace(/^([a-z])%3A\//i, '$1:/')
+      base = 'file://' + (escaped.startsWith('/') ? '' : '/') + escaped
+    }
+    const url = new URL(value, base ?? (value.startsWith('/') ? 'file:///' : undefined))
+    if (url.protocol !== 'file:' || url.host || url.search || /%2f|%5c/i.test(url.pathname)) return null
+    const file = decodeURIComponent(url.pathname).replace(/^\/([a-z]:\/)/i, '$1')
+    const kind = localLinkFileKind(file)
+    return kind ? { kind, path: file, fragment: url.hash } : null
   } catch { return null }
 }
 
@@ -41,13 +55,18 @@ export function guardReadingEvent(event: Event): void {
   event.stopImmediatePropagation()
 }
 
+export function pushReadingPosition(stack: ReadingPosition[], position: ReadingPosition): void {
+  stack.push({ ...position })
+  if (stack.length > 100) stack.shift()
+}
+
 export class ReadingHistory {
-  constructor(private entries: ReadingPosition[]) {}
+  constructor(private entries: ReadingPosition[], private future: ReadingPosition[] = []) {}
   get length(): number { return this.entries.length }
   record(from: ReadingPosition, to: ReadingPosition): boolean {
     if (Math.abs(from.top - to.top) < 1 && Math.abs(from.left - to.left) < 1) return false
-    this.entries.push({ ...from })
-    if (this.entries.length > 100) this.entries.shift()
+    pushReadingPosition(this.entries, from)
+    this.future.length = 0
     return true
   }
   pop(): ReadingPosition | undefined { return this.entries.pop() }
@@ -93,6 +112,7 @@ interface ReadingOptions {
   headings: () => ReadingHeading[]
   pages: () => { step: number; last: number } | null
   history: ReadingPosition[]
+  future?: ReadingPosition[]
   changed: (heading: number, canBack: boolean) => void
   shortcut: (event: KeyboardEvent) => void
   external: (href: string) => void
@@ -116,7 +136,7 @@ export class ReadingDocument {
   private removers: (() => void)[] = []
 
   constructor(private root: HTMLElement, private scroller: HTMLElement, private options: ReadingOptions) {
-    this.history = new ReadingHistory(options.history)
+    this.history = new ReadingHistory(options.history, options.future)
     // 构造时按当前态同步只读；不再无条件加锁，
     // 否则编辑器一创建就失去编辑能力。
     this.syncReadOnly(options.active())
@@ -127,7 +147,16 @@ export class ReadingDocument {
     }
     for (const name of ['mousedown','mouseup','mousemove','pointerdown','pointerup','dblclick','beforeinput','input','paste','cut','drop','dragover']) {
       on(root, name, event => {
-        if (!options.active()) return
+        if (!options.active()) {
+          // Keep the modifier-click target mounted until Muya receives click.
+          const mouse = event as MouseEvent
+          if ((name === 'mousedown' || name === 'mouseup') && (mouse.ctrlKey || mouse.metaKey)
+            && event.target instanceof Element && event.target.closest('a[href], .mu-link')) {
+            event.preventDefault()
+            event.stopImmediatePropagation()
+          }
+          return
+        }
         if (name === 'mousedown' && readingCopyButton(event)) event.preventDefault()
         guardReadingEvent(event)
       }, true)
@@ -172,9 +201,9 @@ export class ReadingDocument {
       const link = target?.closest<HTMLElement & { href?: string }>('a[href], .mu-link')
       if (link && root.contains(link)) {
         event.preventDefault()
-        const href = link.getAttribute('href') || link.href || ''
+        const href = link.getAttribute('href') ?? link.href ?? ''
         if (href.startsWith('#')) this.fragment(href)
-        else options.external(href)
+        else if (href) options.external(href)
       } else if (target?.closest('input,button,textarea,select,[role="checkbox"]')) event.preventDefault()
       guardReadingEvent(event)
     }, true)
@@ -398,7 +427,7 @@ export class ReadingDocument {
     }
     this.queue()
   }
-  go(index: number): boolean {
+  go(index: number, remember = true): boolean {
     if (!this.options.active()) return false
     this.measure()
     const heading = this.headings[index]
@@ -409,22 +438,24 @@ export class ReadingDocument {
       position.column = Math.min(pages.last - 1, this.chapterStart(index, pages.step))
       position.left = position.column * pages.step
     }
-    this.history.record(from,position)
+    if (remember) this.history.record(from,position)
     this.move(position)
     return true
   }
-  fragment(value: string): boolean {
+  fragment(value: string, remember = true): boolean {
     this.measure()
     let id: string
     try { id = decodeURIComponent(value.replace(/^#/,'')) } catch { return false }
     const heading = this.aliases.get(id)
-    if (heading !== undefined) return this.go(heading)
+    if (heading !== undefined) return this.go(heading, remember)
     const target = [...this.root.querySelectorAll<HTMLElement>('[id]')].find(element => element.id === id)
     if (!target) return false
     const rect = target.getBoundingClientRect(), bounds = this.scroller.getBoundingClientRect(), from = this.position(), pages = this.options.pages()
     const position: ReadingPosition = { top: Math.max(0,from.top + rect.top - bounds.top - 30), left: from.left }
     if (pages?.step) { position.top = 0; position.column = Math.min(pages.last - 1,Math.max(0,Math.floor((from.left + rect.left - bounds.left - 44) / pages.step))); position.left = position.column * pages.step }
-    this.history.record(from,position); this.move(position); return true
+    if (remember) this.history.record(from,position)
+    this.move(position)
+    return true
   }
   back(): boolean {
     if (!this.options.active()) return false

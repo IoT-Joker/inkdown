@@ -50,6 +50,7 @@ async function setup(t) {
       vue, '../../../shared/i18n': i18n, '../composables/useI18n': locale
     }, globals)
     const file = load('src/renderer/src/composables/useFile.ts', {
+      vue: require('vue'),
       '../store': store, '../../../shared/i18n': i18n, './useI18n': locale
     }, globals)
     const recovery = load('src/renderer/src/store/recovery.ts', { vue, './index': store }, globals)

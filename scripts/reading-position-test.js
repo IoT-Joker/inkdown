@@ -5,13 +5,19 @@ const path = require('node:path')
 const vm = require('node:vm')
 const ts = require('typescript')
 
-function load(name) {
-  const file = path.join(__dirname, '../src/renderer/src/editor', name + '.ts')
+function load(name, directory = path.join(__dirname, '../src/renderer/src/editor')) {
+  const file = path.resolve(directory, name + '.ts')
   const js = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
   }).outputText
   const exports = {}
-  vm.runInNewContext(js, { exports })
+  vm.runInNewContext(js, {
+    exports,
+    require(id) {
+      if (!id.startsWith('.')) throw new Error('Unexpected dependency: ' + id)
+      return load(id, path.dirname(file))
+    }
+  }, { filename: file })
   return exports
 }
 const { ReadingDocument, ReadingHistory } = load('reading')

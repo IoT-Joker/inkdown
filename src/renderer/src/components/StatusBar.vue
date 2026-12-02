@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick } from 'vue'
 import { getActiveTab, isDirty, state } from '../store'
 import { displayShortcutFor, executeCommand } from '../composables/useCommands'
 import { useI18n } from '../composables/useI18n'
@@ -23,38 +23,46 @@ const cursorLabel = computed(() => {
   return t('status.line', { n: anchor.line + 1 })
 })
 
-const renderedLabel = computed(() => tab.value?.readingMode ? t('status.reading') : t('status.wysiwyg'))
+async function selectRendered(readOnly: boolean): Promise<void> {
+  const current = tab.value
+  if (!current) return
+  current.readingMode = readOnly
+  state.viewMode = 'wysiwyg'
+  if (readOnly) return
+
+  await nextTick()
+  if (tab.value === current && state.viewMode === 'wysiwyg' && !state.readingMode) {
+    await executeCommand('view:focusEditor')
+  }
+}
 </script>
 
 <template>
   <footer class="status-bar">
     <div class="status-left">
       <button v-if="state.viewMode === 'wysiwyg'" class="status-btn reading-back" :disabled="!state.readingMode || !state.readingCanGoBack"
-        :title="`${t('reading.back')} · Alt+←`" @click="executeCommand('reading:back')">← {{ t('reading.back') }}</button>
-      <span class="status-item">{{ savedLabel }}</span>
+        :title="`${t('reading.back')} · Alt+←`" :aria-label="t('reading.back')" @click="executeCommand('reading:back')">←</button>
+      <button v-if="state.viewMode === 'wysiwyg'" class="status-btn reading-forward" :disabled="!state.readingMode || !state.readingCanGoForward"
+        :title="`${t('reading.forward')} · Alt+→`" :aria-label="t('reading.forward')" @click="executeCommand('reading:forward')">→</button>
+      <span class="status-item save-state" :class="{ pending: tab && isDirty(tab) }">{{ savedLabel }}</span>
       <span v-if="tab?.filePath" class="status-item path" :title="tab.filePath">
         {{ tab.filePath }}
       </span>
     </div>
     <div class="status-right">
+      <div class="view-controls">
       <div class="view-switch" role="group" :aria-label="t('menu.view')">
-        <!--
-          所见即所得按钮：已在所见即所得时点击切换编辑 / 阅读，
-          在其它视图时点击先回到所见即所得。
-        -->
-        <button class="status-btn" :class="{ on: state.viewMode === 'wysiwyg' }" :aria-pressed="state.viewMode === 'wysiwyg'"
-          :title="state.viewMode === 'wysiwyg'
-            ? (state.readingMode ? t('view.readingToEditHint') : t('view.editToReadingHint'))
-            : undefined"
-          @click="state.viewMode === 'wysiwyg'
-            ? executeCommand('view:toggleReading')
-            : (state.viewMode = 'wysiwyg')">
-          <svg v-if="tab?.readingMode" aria-hidden="true" viewBox="0 0 16 16"><path d="M8 4c-1.5-1-4-1.5-6-1v9c2-.5 4.5 0 6 1 1.5-1 4-1.5 6-1V3c-2-.5-4.5 0-6 1Zm0 0v9"/></svg>
-          {{ renderedLabel }}
+        <button class="status-btn view-read" :class="{ on: state.readingMode }" :aria-pressed="state.readingMode"
+          :title="t('view.readOnlyHint')" @click="selectRendered(true)">
+          <svg aria-hidden="true" viewBox="0 0 16 16"><rect x="3.2" y="7" width="9.6" height="7.3" rx="1.8"/><path d="M5.2 7V4.5a2.8 2.8 0 0 1 5.6 0V7"/></svg>
+          {{ t('status.readOnly') }}
         </button>
+        <button class="status-btn view-edit" :class="{ on: state.viewMode === 'wysiwyg' && !state.readingMode }"
+          :aria-pressed="state.viewMode === 'wysiwyg' && !state.readingMode" :title="t('status.wysiwyg')"
+          @mousedown.left.prevent @click="selectRendered(false)">{{ t('menu.edit') }}</button>
         <button class="status-btn source-preview-toggle" :class="{ on: state.viewMode === 'split' }" :aria-pressed="state.viewMode === 'split'"
           @click="state.viewMode = 'split'">{{ t('view.splitPreview') }}</button>
-        <button class="status-btn" :class="{ on: state.viewMode === 'source' }" :aria-pressed="state.viewMode === 'source'"
+        <button class="status-btn view-source" :class="{ on: state.viewMode === 'source' }" :aria-pressed="state.viewMode === 'source'"
           @click="state.viewMode = 'source'">{{ t('status.source') }}</button>
       </div>
       <button v-if="state.viewMode === 'wysiwyg'" class="status-btn columns-toggle"
@@ -66,103 +74,116 @@ const renderedLabel = computed(() => tab.value?.readingMode ? t('status.reading'
         </svg>
         {{ t('view.continuousColumns') }}
       </button>
-      <button v-if="state.viewMode !== 'wysiwyg'" class="status-btn" :class="{ on: state.focusMode }" :title="`${t('menu.view.toggleFocus')} ${displayShortcutFor('view:toggleFocus')}`" @click="executeCommand('view:toggleFocus')">
+      <button v-if="state.viewMode !== 'wysiwyg'" class="status-btn" :class="{ on: state.focusMode }" :aria-pressed="state.focusMode" :title="`${t('menu.view.toggleFocus')} ${displayShortcutFor('view:toggleFocus')}`" @click="executeCommand('view:toggleFocus')">
         {{ t('status.focus') }}
       </button>
       <button v-if="state.viewMode !== 'wysiwyg'"
         class="status-btn"
         :class="{ on: state.typewriterMode }"
+        :aria-pressed="state.typewriterMode"
         :title="`${t('menu.view.toggleTypewriter')} ${displayShortcutFor('view:toggleTypewriter')}`"
         @click="executeCommand('view:toggleTypewriter')"
       >
         {{ t('status.typewriter') }}
       </button>
+      </div>
+      <div class="status-meta">
       <button class="status-btn" :title="t('status.switchTheme', { theme: themeLabel })" @click="executeCommand('view:toggleTheme')">
         {{ themeLabel }}
       </button>
       <span class="status-item">{{ t('status.words', { n: state.wordCount }) }}</span>
       <span class="status-item">{{ cursorLabel }}</span>
       <span class="status-item zoom">{{ Math.round(state.zoom * 100) }}%</span>
+      </div>
     </div>
   </footer>
 </template>
 
 <style scoped>
 .status-bar {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-areas: "document views meta";
   align-items: center;
-  justify-content: space-between;
-  height: 26px;
+  gap: 3px 10px;
   flex: none;
-  padding: 0 10px;
+  padding: 3px 10px;
   border-top: 1px solid var(--ty-border);
   background: var(--ty-statusbar-bg);
-  font-size: 11px;
   color: var(--ty-muted);
+  font-size: 11px;
   user-select: none;
 }
-.status-left,
-.status-right {
+.status-right { display: contents; }
+.status-left, .view-controls, .status-meta, .view-switch {
   display: flex;
   align-items: center;
-  gap: 10px;
   min-width: 0;
 }
-.status-item {
-  white-space: nowrap;
+.status-left { grid-area: document; gap: 4px; }
+.view-controls { grid-area: views; gap: 4px; }
+.status-meta {
+  grid-area: meta;
+  gap: 8px;
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--ty-border);
+  font-variant-numeric: tabular-nums;
 }
-.status-item.path {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 46vw;
+.status-item, .status-btn { white-space: nowrap; }
+.status-item.path { overflow: hidden; text-overflow: ellipsis; }
+.save-state { color: var(--ty-text); }
+.save-state.pending::before {
+  content: '';
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-inline-end: 4px;
+  border-radius: 50%;
+  background: var(--ty-accent);
+  vertical-align: 2px;
 }
 .status-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
+  min-height: 22px;
+  padding: 1px 6px;
   border: 0;
-  border-radius: 3px;
+  border-radius: 4px;
   background: transparent;
-  color: var(--ty-muted);
-  font-size: 11px;
-  padding: 2px 6px;
+  color: var(--ty-text);
+  font: inherit;
   cursor: pointer;
 }
-.status-btn:disabled { opacity: .4; cursor: default; }
-.status-btn:hover {
-  background: var(--ty-hover);
+.status-btn:disabled { opacity: .42; cursor: default; }
+.status-btn:enabled:hover { background: var(--ty-hover-strong); }
+.status-btn.on { color: var(--ty-accent); background: var(--ty-active); }
+.status-left .status-btn { min-width: 23px; padding-inline: 3px; }
+.status-btn:focus-visible { outline: 2px solid var(--ty-accent); outline-offset: -2px; }
+.view-switch { gap: 2px; padding: 2px; border-radius: 6px; background: var(--ty-hover); }
+.view-switch .status-btn { padding-inline: 8px; }
+.view-switch .status-btn.on {
+  background: var(--ty-bg);
   color: var(--ty-text);
+  font-weight: 600;
+  box-shadow: 0 0 0 1px var(--ty-border);
 }
-.status-btn.on {
-  color: var(--ty-accent);
-  background: var(--ty-active);
-}
-.columns-toggle svg {
-  width: 15px;
-  height: 13px;
+.status-btn svg {
+  width: 14px;
+  height: 14px;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.25;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.split-toggle span {
-  max-width: 76px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+@media (max-width: 960px) {
+  .status-bar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "document meta" "views views";
+    padding: 3px 8px 4px;
+  }
+  .view-controls { border-top: 1px solid var(--ty-border); padding-top: 3px; }
 }
-.zoom {
-  min-width: 34px;
-  text-align: right;
-}
-</style>
-
-<style scoped>
-.view-switch { display: inline-flex; align-items: stretch; gap: 2px; padding: 2px; border-radius: 6px; background: var(--ty-hover); }
-.view-switch .status-btn { min-height: 18px; padding: 1px 8px; border-radius: 4px; white-space: nowrap; }
-.view-switch .status-btn.on { background: var(--ty-bg); color: var(--ty-text); font-weight: 600; box-shadow: 0 0 0 1px var(--ty-border); }
-.view-switch svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-linejoin: round; }
-.status-btn:focus-visible { outline: 2px solid var(--ty-accent); outline-offset: -1px; }
-@media (max-width: 800px) { .status-right { gap: 3px; } .status-item.path { max-width: 25vw; } }
 </style>

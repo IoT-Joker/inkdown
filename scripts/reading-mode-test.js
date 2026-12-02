@@ -12,7 +12,7 @@ function load(name, dependencies = {}, globals = {}) {
   }, exports)
   return exports
 }
-const api = load('src/renderer/src/editor/reading.ts')
+const api = load('src/renderer/src/editor/reading.ts', { '../../../shared/localLink': load('src/shared/localLink.ts') })
 function required(name) { assert.equal(typeof api[name], 'function', name+' must be implemented'); return api[name] }
 test('reading blocks document mutations while keeping find, copy, navigation and file actions', () => {
   const allowed = required('readingCommandAllowed')
@@ -33,6 +33,16 @@ test('reading Back is LIFO, ignores no-op jumps, and does not leak across tabs',
   assert.deepEqual(JSON.parse(JSON.stringify(a.pop())),{top:80,left:0})
   assert.equal(a.pop(),undefined)
 })
+test('a new jump clears Forward while a no-op keeps it available', () => {
+  const future = [{top: 800, left: 0, tabId: 'other'}]
+  const history = new api.ReadingHistory([], future)
+  const position = {top: 50, left: 0}
+  history.record(position, position)
+  assert.equal(future.length, 1)
+  history.record(position, {top: 100, left: 0})
+  assert.equal(future.length, 0)
+})
+
 test('reading history survives a navigator being recreated for the same tab', () => {
   const History=required('ReadingHistory'),saved=[]
   new History(saved).record({top:20,left:600,column:1},{top:20,left:1200,column:2})

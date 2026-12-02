@@ -71,7 +71,7 @@ export default function link(
             // no-text-link
             return [
                 h(
-                    `span.${CLASS_NAMES.MU_GRAY}.${CLASS_NAMES.MU_REMOVE}`,
+                    `span.${CLASS_NAMES.MU_GRAY}.mu-link-marker.${CLASS_NAMES.MU_REMOVE}`,
                     firstMiddleBracket,
                 ),
                 h(
@@ -96,13 +96,13 @@ export default function link(
                         ),
                     ],
                 ),
-                h(`span.${CLASS_NAMES.MU_GRAY}.${CLASS_NAMES.MU_REMOVE}`, lastBracket),
+                h(`span.${CLASS_NAMES.MU_GRAY}.mu-link-marker.${CLASS_NAMES.MU_REMOVE}`, lastBracket),
             ];
         }
         else {
             // has children
             return [
-                h(`span.${className}.${CLASS_NAMES.MU_REMOVE}`, firstBracket),
+                h(`span.${className}.mu-link-marker.${CLASS_NAMES.MU_REMOVE}`, firstBracket),
                 h(
                     `span.${CLASS_NAMES.MU_INLINE_RULE}.${CLASS_NAMES.MU_LINK}`,
                     {
@@ -142,9 +142,9 @@ export default function link(
                         ),
                     ],
                 ),
-                h(`span.${className}.${CLASS_NAMES.MU_REMOVE}`, middleBracket),
+                h(`span.${className}.mu-link-marker.${CLASS_NAMES.MU_REMOVE}`, middleBracket),
                 h(
-                    `span.${linkClassName}.${CLASS_NAMES.MU_REMOVE}`,
+                    `span.${linkClassName}.mu-link-marker.${CLASS_NAMES.MU_REMOVE}`,
                     {
                         attrs: { spellcheck: 'false' },
                     },
@@ -159,7 +159,7 @@ export default function link(
                         ),
                     ],
                 ),
-                h(`span.${className}.${CLASS_NAMES.MU_REMOVE}`, lastBracket),
+                h(`span.${className}.mu-link-marker.${CLASS_NAMES.MU_REMOVE}`, lastBracket),
             ];
         }
     }

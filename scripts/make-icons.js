@@ -4,6 +4,8 @@
  */
 const { spawn } = require('child_process')
 const path = require('path')
+const { copyFileSync, mkdtempSync, rmSync } = require('node:fs')
+const { tmpdir } = require('node:os')
 
 const root = __dirname.replace(/[\\/]scripts$/, '')
 const electron = path.join(root, 'node_modules', 'electron', 'dist', 'electron.exe')
@@ -18,7 +20,8 @@ delete env.INKDOWN_SCREENSHOT
 delete env.INKDOWN_SHOT_EN
 delete env.INKDOWN_SHOT_FIND
 
-const child = spawn(electron, ['.'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] })
+const profile = mkdtempSync(path.join(tmpdir(), 'inkdown-icons-'))
+const child = spawn(electron, ['.', '--user-data-dir=' + profile], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] })
 
 let out = ''
 let err = ''
@@ -32,6 +35,7 @@ const finish = (code, reason) => {
   try {
     child.kill('SIGKILL')
   } catch {}
+  try { rmSync(profile, { recursive: true, force: true }) } catch { /* Chromium may still hold a handle. */ }
   process.exit(code)
 }
 
@@ -40,6 +44,9 @@ const timer = setTimeout(() => finish(1, 'FAILED - 图标生成超时'), 90000)
 child.on('exit', (code) => {
   clearTimeout(timer)
   const passed = /\[icon\] PASS/.test(out) || /\[icon\] PASS/.test(err)
+  if (code === 0 && passed) {
+    copyFileSync(path.join(outDir, 'icon.png'), path.join(root, 'src', 'renderer', 'src', 'assets', 'icon.png'))
+  }
   finish(code === 0 && passed ? 0 : 1, `exit=${code}, passed=${passed}, 输出目录=${outDir}`)
 })
 

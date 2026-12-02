@@ -11,15 +11,19 @@ import { lexBlock } from '@muyajs/core/utils/marked/lexBlock'
 import { patchPreview, previewBlockOffsets } from '../editor/previewBlocks'
 import { PreviewDiagrams, preparePreviewDiagrams } from '../editor/previewDiagrams'
 import { DeferredDiagrams } from '../editor/deferredDiagrams'
-import { ReadingDocument, readingHeadingElements, readingLinkTarget, readingRenderMarkdown, type ReadingPosition } from '../editor/reading'
+import { ReadingDocument, pushReadingPosition, readingHeadingAliases, readingHeadingElements, readingLinkTarget, readingRenderMarkdown, type ReadingPosition } from '../editor/reading'
+import { readTableCells, tableCellAt } from '../editor/tableClipboard'
+import type { TableCopyScope } from '../../../shared/tableClipboard'
 import { buildSearchResults } from '../editor/searchResults'
 import { getBlock } from '@muyajs/core/utils/dom'
+import { resolveEndpoint } from '@muyajs/core/selection/dom'
 import { resolveExportImageSrc } from '@muyajs/core/utils/fileUrl'
 
 // 供主进程端到端自检调用
 ;(window as unknown as Record<string, unknown>).__inkdownExport = { buildHtmlForCheck }
-import { getActiveTab, isDirty, state, settings, type Tab } from '../store'
+import { getActiveTab, isDirty, pushRecent, state, settings, type Tab } from '../store'
 import { baseName, pathKey } from '../composables/useFile'
+import { closedTabEditor, type ClosedTabView } from '../store'
 import { ReadingPlaces, type ReadingBookmark } from '../editor/readingPosition'
 
 const editorScrollRef = ref<HTMLElement | null>(null)
@@ -56,8 +60,14 @@ function applySourceEdit(snapshot: TextSnapshot): void {
   })
 }
 const { t, locale } = useI18n()
-const codeCopyFeedback = ref('')
-let codeCopyTimer: number | undefined
+const copyFeedback = ref('')
+let copyFeedbackTimer: number | undefined
+
+function showCopyFeedback(key: string): void {
+  window.clearTimeout(copyFeedbackTimer)
+  copyFeedback.value = key
+  copyFeedbackTimer = window.setTimeout(() => { copyFeedback.value = '' }, 2000)
+}
 
 async function copyReadingCode(button: HTMLElement): Promise<void> {
   const block = getBlock(button.parentElement)
@@ -70,9 +80,7 @@ async function copyReadingCode(button: HTMLElement): Promise<void> {
     feedback = 'reading.copyCodeFailed'
   }
   if (!button.isConnected || !isReading.value) return
-  window.clearTimeout(codeCopyTimer)
-  codeCopyFeedback.value = feedback
-  codeCopyTimer = window.setTimeout(() => { codeCopyFeedback.value = '' }, 1600)
+  showCopyFeedback(feedback)
 }
 
 watch(locale, () => currentSession?.reading?.refreshCopyCodeLabels())
@@ -555,7 +563,14 @@ function onPreviewClick(event: MouseEvent): void {
   const root = previewRef.value
   const ta = sourceRef.value
   if (!isSplit.value || !root || !ta || !(event.target instanceof Element)) return
-  if (event.target.closest('a, button, input, select, textarea, summary')) return
+  const link = event.target.closest('a')
+  if (link) {
+    event.preventDefault()
+    const href = link.getAttribute('href')
+    if (href) void openReadingLink(null, href)
+    return
+  }
+  if (event.target.closest('button, input, select, textarea, summary')) return
   // Do not steal the selection when the user is copying preview text.
   const selection = window.getSelection()
   if (selection && !selection.isCollapsed && root.contains(selection.anchorNode)) return
@@ -907,12 +922,18 @@ function createEditorSession(tab: Tab | undefined): EditorSession | null {
     headings: () => instance.getTOC().map(item => ({ slug: item.slug, githubSlug: item.githubSlug })),
     pages: () => columnsActive.value && columnStride.value > 0 ? { step: columnStride.value, last: columnsLastStart.value } : null,
     history,
-    changed: (heading, canBack) => { if (currentSession === session && isReading.value) { state.readingHeadingIndex = heading; state.readingCanGoBack = canBack } },
+    future: tab?.readingFuture,
+    changed: heading => { if (currentSession === session && isReading.value) state.readingHeadingIndex = heading },
     copyCode: copyReadingCode,
     copyCodeLabel: () => t('reading.copyCode'),
     shortcut: dispatchReadingShortcut,
     external: href => { void openReadingLink(session, href) },
     restore: position => restoreReadingPosition(session, position)
+  })
+  instance.on('format-click', ({ formatType, data }) => {
+    if (formatType === 'link' && data?.href && state.viewMode === 'wysiwyg' && !isReading.value) {
+      void openReadingLink(session, data.href)
+    }
   })
   session.markdown = instance.getMarkdown()
   sessionSettings.set(instance, settingsGeneration)
@@ -1016,9 +1037,9 @@ function activateEditor(tab: Tab): void {
   }
   if (!next) return
   if (!next.instance.domNode.isConnected) editorScrollRef.value.appendChild(next.instance.domNode)
+  next.instance.editor.scrollPage?.resumeRendering()
   next.instance.setFocusMode(false)
   state.readingHeadingIndex = -1
-  state.readingCanGoBack = !!tab.readingHistory?.length
   next.reading?.activate()
   observeColumnContent()
   // Map order is an LRU; keep a bounded number of live trees.
@@ -1073,9 +1094,80 @@ function loadTab(tab: Tab): void {
   restoreSearchIfNeeded()
 }
 
+// Capture the outgoing viewport before the shared textarea or Muya mount changes owner.
+// Keep only the last view for each live tab, including tabs evicted from the editor LRU.
+const lastTabViews = new WeakMap<Tab, ClosedTabView>()
+function captureClosedView(tab: Tab): ClosedTabView {
+  const mode = state.viewMode
+  const columns = state.wysiwygColumns
+  if (mode !== 'wysiwyg') {
+    const ta = sourceRef.value
+    const scroll = ta?.closest('.source-scroll')
+    return { mode, columns, position: { top: scroll?.scrollTop ?? 0, left: scroll?.scrollLeft ?? 0 },
+      selection: ta ? { start: ta.selectionStart, end: ta.selectionEnd, direction: ta.selectionDirection } : undefined }
+  }
+  const scroll = editorScrollRef.value
+  const session = currentSession
+  if (!scroll || session?.id !== tab.id) return { mode, columns }
+  const column = columnsActive.value && columnStride.value > 0
+    ? (columnRestorePending?.session === session ? columnRestorePending.start : Math.round(scroll.scrollLeft / columnStride.value))
+    : undefined
+  return { mode, columns, position: { top: scroll.scrollTop, left: scroll.scrollLeft, column },
+    cursor: tab.readingMode ? null : captureNativeCursor() ?? session.cursor }
+}
+watch(() => state.activeId, (_, previous) => {
+  const outgoing = state.tabs.find(tab => tab.id === previous)
+  if (outgoing?.filePath) lastTabViews.set(outgoing, captureClosedView(outgoing))
+}, { flush: 'sync' })
+
+closedTabEditor.capture = tab => tab.id === state.activeId ? captureClosedView(tab) : lastTabViews.get(tab)
+closedTabEditor.restore = async (tab, view) => {
+  // Let the mode watcher mount/focus its editor and resize the source textarea first.
+  await nextTick()
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+  const stillActive = () => state.activeId === tab.id && state.viewMode === view.mode
+  if (!stillActive() || !view.position) return
+  const pos = view.position
+  if (view.mode !== 'wysiwyg') {
+    const ta = sourceRef.value
+    if (!ta) return
+    ta.focus({ preventScroll: true })
+    if (view.selection) ta.setSelectionRange(view.selection.start, view.selection.end, view.selection.direction)
+    onSourceCaretMove()
+    const scroll = ta.closest('.source-scroll')
+    if (scroll) { scroll.scrollLeft = pos.left; scroll.scrollTop = pos.top }
+    return
+  }
+  const session = currentSession
+  if (!session || session.id !== tab.id) return
+  const restore = () => {
+    if (!stillActive() || session !== currentSession) return
+    session.cursor = view.cursor ?? null
+    session.scrollTop = pos.top
+    session.scrollLeft = pos.left
+    session.columnStart = pos.column ?? 0
+    applyViewState(tab)
+    if (readingVisit?.id === tab.id) {
+      readingVisit.offer = null
+      resumeOffer.value = null
+    }
+  }
+  // Long documents mount in batches. Later pages/cursors need the full block tree.
+  const page = session.instance.editor.scrollPage
+  if (page?.isRendering) {
+    session.instance.once('muya-update-state-done', restore)
+  } else restore()
+}
+onBeforeUnmount(() => {
+  delete closedTabEditor.capture
+  delete closedTabEditor.restore
+})
+
+let activeTabRevision = 0
 watch(
   () => state.activeId,
   () => {
+    ++activeTabRevision
     stashViewState()
     const tab = activeTab.value
     if (!tab) {
@@ -1164,6 +1256,15 @@ watch(
 )
 
 watch(() => state.tabs.map((tab) => tab.id), (ids) => {
+  const live = new Set(ids)
+  for (const tab of state.tabs) {
+    for (const stack of [tab.readingHistory, tab.readingFuture]) {
+      for (let i = stack.length - 1; i >= 0; i--) {
+        const id = stack[i].tabId
+        if (id && !live.has(id)) stack.splice(i, 1)
+      }
+    }
+  }
   for (const id of sourceHistories.keys()) if (!ids.includes(id)) sourceHistories.delete(id)
   for (const [id, session] of editorSessions) {
     if (!ids.includes(id) && session !== currentSession) { destroySession(session); editorSessions.delete(id) }
@@ -1183,6 +1284,47 @@ watch(
 function focus(): void {
   if (isSource.value || isSplit.value) sourceRef.value?.focus()
   else muya?.domNode.focus({ preventScroll: true })
+}
+
+// Invoked by the Edit button after the active document is unlocked and mounted.
+function focusForEditing(): void {
+  const scroller = editorScrollRef.value
+  if (!scroller || !muya || isReading.value || state.viewMode !== 'wysiwyg') {
+    focus()
+    return
+  }
+
+  const bounds = scroller.getBoundingClientRect()
+  const visible = (r: DOMRect) =>
+    r.bottom > bounds.top && r.top < bounds.bottom && r.right >= bounds.left && r.left < bounds.right
+  const selection = window.getSelection()
+  const live = captureNativeCursor()
+  if (live && selection?.rangeCount && visible(selection.getRangeAt(0).getBoundingClientRect())) {
+    muya.domNode.focus({ preventScroll: true })
+    muya.setCursor(live)
+    return
+  }
+
+  // With no visible selection, begin on the line in view, including in a later spread.
+  const range = document.caretRangeFromPoint(bounds.left + bounds.width / 4, bounds.top + 24)
+  const caret = range && resolveEndpoint(range.startContainer, range.startOffset)
+  if (caret && caret.block.muya === muya && visible(range!.getBoundingClientRect())) {
+    muya.domNode.focus({ preventScroll: true })
+    caret.block.setCursor(caret.offset, caret.offset, true)
+    return
+  }
+
+  // Whitespace, an image, or an empty paragraph may not yield a text hit.
+  for (const leaf of muya.domNode.querySelectorAll<HTMLElement>('.mu-content')) {
+    if (!Array.from(leaf.getClientRects()).some(visible)) continue
+    const block = getBlock(leaf)
+    if (block?.isContent()) {
+      muya.domNode.focus({ preventScroll: true })
+      block.setCursor(0, 0, true)
+      return
+    }
+  }
+  focus()
 }
 
 /**
@@ -1213,7 +1355,7 @@ const menuRef = ref<HTMLElement | null>(null)
  * 全部复用已有命令，不再单独实现逻辑 —— 菜单只是给这些命令
  * 增加一个更顺手的入口（和 Typora 一致的操作习惯）。
  */
-const editorMenuItems = computed<Array<{ label: string; command: string } | { separator: true }>>(
+const bodyMenuItems = computed<Array<{ label: string; command: string } | { separator: true }>>(
   () => isReading.value ? [
     { label: t('reading.copy'), command: 'edit:copy' },
     { label: t('reading.selectAll'), command: 'edit:selectAll' },
@@ -1235,7 +1377,33 @@ const editorMenuItems = computed<Array<{ label: string; command: string } | { se
   ]
 )
 
-/** 打开正文右键菜单。 */
+const menuCell = ref<HTMLTableCellElement | null>(null)
+const editorMenuItems = computed(() => {
+  if (!menuCell.value) return bodyMenuItems.value
+  const actions = [
+    { label: t('tableCopy.cell'), command: 'table:copyCell' },
+    { label: t('tableCopy.excel'), command: 'table:copyExcel' }
+  ]
+  return isSplit.value ? actions : [...actions, { separator: true as const }, ...bodyMenuItems.value]
+})
+
+function renderedTableRoot(): HTMLElement | null {
+  return isSplit.value ? previewRef.value : muya?.domNode ?? null
+}
+
+async function copyMenuTable(cell: HTMLTableCellElement | null, scope: TableCopyScope): Promise<void> {
+  try {
+    if (cell && renderedTableRoot()?.contains(cell) &&
+      await window.inkdown.writeClipboardTable(readTableCells(cell, scope), scope)) {
+      showCopyFeedback(scope === 'cell' ? 'tableCopy.copiedCell' : 'tableCopy.copiedTable')
+      return
+    }
+  } catch {
+    // IPC rejection and a declined native clipboard write share the same feedback.
+  }
+  showCopyFeedback('tableCopy.failed')
+}
+
 /**
  * 关闭右键菜单时挂上的 window 监听清理函数。
  *
@@ -1248,6 +1416,7 @@ let menuCloseCleanup: (() => void) | null = null
 /** 统一的关闭入口：隐藏菜单 + 移除临时监听。 */
 function closeEditorMenu(): void {
   editorMenu.visible = false
+  menuCell.value = null
   if (menuCloseCleanup) {
     menuCloseCleanup()
     menuCloseCleanup = null
@@ -1255,8 +1424,7 @@ function closeEditorMenu(): void {
 }
 
 function onEditorContextMenu(e: MouseEvent): void {
-  // 源码/分栏模式用浏览器原生菜单即可（textarea 的复制粘贴足够）
-  if (isSource.value || isSplit.value) return
+  if (isSource.value) return
   // 只处理编辑器区域内的右键
   const host = hostRef.value
   if (!host) return
@@ -1266,6 +1434,8 @@ function onEditorContextMenu(e: MouseEvent): void {
   if (!(target instanceof Node) || !host.contains(target)) return
   // 表格拖拽条等浮层自己处理右键
   if ((target as HTMLElement).closest?.('.mu-float-container')) return
+  const cell = tableCellAt(target, renderedTableRoot())
+  if (isSplit.value && !cell) return
 
   e.preventDefault()
   // 阻止冒泡：否则本次事件会继续传到 window，
@@ -1273,9 +1443,16 @@ function onEditorContextMenu(e: MouseEvent): void {
   e.stopPropagation()
   // 先清掉上一轮可能残留的监听，避免叠加
   closeEditorMenu()
+  menuCell.value = cell
   editorMenu.visible = true
   editorMenu.x = e.clientX
   editorMenu.y = e.clientY
+  if (cell) nextTick(() => {
+    if (menuCell.value !== cell || !menuRef.value) return
+    const { width, height } = menuRef.value.getBoundingClientRect()
+    editorMenu.x = Math.max(0, Math.min(editorMenu.x, window.innerWidth - width))
+    editorMenu.y = Math.max(0, Math.min(editorMenu.y, window.innerHeight - height))
+  })
   // 弹出瞬间抓住选区文字：稍后点击菜单项会清掉选区
   editorMenu.selectedText = currentSession?.reading?.selectedText() ?? ''
 
@@ -1306,9 +1483,14 @@ function onEditorContextMenu(e: MouseEvent): void {
 
 /** 执行右键菜单里的命令。 */
 function runEditorMenuCommand(command: string): void {
+  const cell = menuCell.value
   // 走统一关闭：只设 visible=false 会留下 window 监听，
   // 下次右键菜单弹出后会被残留监听立刻关掉
   closeEditorMenu()
+  if (command === 'table:copyCell' || command === 'table:copyExcel') {
+    void copyMenuTable(cell, command === 'table:copyCell' ? 'cell' : 'table')
+    return
+  }
   // 「复制选中文字」直接用菜单弹出时缓存的内容。
   // 点击菜单项会让 document 选区被清除，此时再走 edit:copy
   // 去读 selectedText() 只会拿到空字符串，表现为「点了没反应」。
@@ -1746,7 +1928,8 @@ function registerEditorCommands(): void {
   }
 
   const commands: Record<string, () => void | Promise<void>> = {
-    'reading:back': () => { currentSession?.reading?.back() },
+    'reading:back': () => travelReadingHistory('back'),
+    'reading:forward': () => travelReadingHistory('forward'),
     'edit:copy': () => { const text = currentSession?.reading?.selectedText() ?? ''; if (text) void window.inkdown.writeClipboardText(text) },
     'edit:selectAll': () => { currentSession?.reading?.selectAll() },
     'edit:undo': () => muya?.undo(),
@@ -1754,7 +1937,7 @@ function registerEditorCommands(): void {
     'edit:copyMarkdown': () => isReading.value ? window.inkdown.writeClipboardText(currentSession?.reading?.copyMarkdown(activeTab.value?.content ?? '') ?? '') : muya?.copyAsMarkdown(),
     'edit:copyHtml': () => isReading.value ? window.inkdown.writeClipboardText(currentSession?.reading?.copyHtml(() => renderPreviewHtml(activeTab.value?.content ?? '')) ?? '') : muya?.copyAsHtml(),
     'edit:pastePlain': () => void muya?.pasteAsPlainText(),
-    'view:focusEditor': () => focus(),
+    'view:focusEditor': focusForEditing,
     'file:exportHtml': () => void exportHtml(),
     'file:exportPdf': () => void exportPdf(),
     'file:exportDocx': () => void exportDocxFile(),
@@ -2266,23 +2449,112 @@ function onGotoLine(e: Event): void {
   })
 }
 
-async function openReadingLink(session: EditorSession, href: string): Promise<void> {
-  if (currentSession !== session || !isReading.value) return
-  const owner = state.tabs.find(tab => tab.id === session.id)
-  const target = readingLinkTarget(href, owner?.filePath ?? null)
-  if (!target) return
-  if (target.kind === 'fragment') { session.reading?.fragment(target.href); return }
-  if (target.kind === 'external') { await window.inkdown.openExternal(target.href); return }
+async function openReadingLink(session: EditorSession | null, href: string): Promise<void> {
+  const owner = activeTab.value
+  if (!owner || (session ? session !== currentSession || session.id !== owner.id : !isSplit.value)) return
+  const target = readingLinkTarget(href, owner.filePath)
+  let destination = href
   try {
-    const { useFile } = await import('../composables/useFile')
-    await useFile().openPath(target.path)
-    if (!target.fragment) return
-    const incoming = currentSession
-    scheduleColumnLayout()
-    requestAnimationFrame(() => { void nextTick(() => {
-      if (isReading.value && currentSession === incoming && activeTab.value?.filePath?.replace(/\\/g,'/').toLowerCase() === target.path.toLowerCase()) incoming?.reading?.fragment(target.fragment)
-    }) })
-  } catch { state.notice = { text: t('reading.linkUnavailable') } }
+    if (!target) throw new Error('Unsupported link')
+    if (target.kind === 'external') {
+      await window.inkdown.openExternal(target.href)
+      return
+    }
+    if (target.kind === 'fragment') {
+      if (session && isReading.value) {
+        session.reading?.fragment(target.href)
+        return
+      }
+      const id = decodeURIComponent(target.href.slice(1))
+      const root = session?.instance.domNode ?? previewRef.value
+      if (!id || !root) return
+      const index = session && readingHeadingAliases(session.instance.getTOC()).get(id)
+      const heading = typeof index === 'number' ? readingHeadingElements(root)[index] : null
+      const element = heading ?? root.querySelector<HTMLElement>('#' + CSS.escape(id))
+      element?.scrollIntoView({ block: 'start' })
+      return
+    }
+    destination = target.path
+    const documentPath = await window.inkdown.openLocalLink(target.path)
+    if (documentPath && activeTab.value?.id === owner.id) {
+      await navigateDocumentLink(session, documentPath, target.fragment)
+    }
+  } catch {
+    if (activeTab.value?.id === owner.id) state.notice = { text: t('reading.linkUnavailable') + ' ' + destination }
+  }
+}
+
+let documentLinkRequest = 0
+
+async function navigateDocumentLink(session: EditorSession | null, path: string, fragment: string): Promise<void> {
+  const origin = activeTab.value
+  if (!origin || (session && origin.id !== session.id)) return
+  const request = ++documentLinkRequest
+  const originRevision = activeTabRevision
+  const from = isReading.value ? session?.reading?.position() : undefined
+  const { useFile } = await import('../composables/useFile')
+  await useFile().openPath(path, { activate: false })
+  if (request !== documentLinkRequest || activeTabRevision !== originRevision) return
+  const target = state.tabs.find(tab => tab.filePath && pathKey(tab.filePath) === pathKey(path))
+  if (!target) return
+  const cross = target.id !== origin.id
+  if (from && cross) {
+    pushReadingPosition(target.readingHistory, { ...from, tabId: origin.id })
+    origin.readingFuture.length = 0
+    target.readingFuture.length = 0
+    target.readingMode = true
+  }
+  state.activeId = target.id
+  if (target.filePath) pushRecent(target.filePath)
+  if (!fragment) return
+  const destinationRevision = activeTabRevision
+  if (!isReading.value) {
+    state.viewMode = 'wysiwyg'
+    state.readingMode = true
+  }
+  await nextTick()
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+  if (request !== documentLinkRequest || destinationRevision !== activeTabRevision || currentSession?.id !== target.id || !isReading.value) return
+  runAfterReadingLayout(currentSession, reader => {
+    if (!reader.fragment(fragment, !(cross && from))) state.notice = { text: t('reading.missingAnchor') }
+  })
+}
+
+async function travelReadingHistory(direction: 'back' | 'forward'): Promise<void> {
+  const origin = activeTab.value
+  if (!origin || !isReading.value || currentSession?.id !== origin.id || !currentSession.reading) return
+  ++documentLinkRequest
+  const stack = direction === 'back' ? origin.readingHistory : origin.readingFuture
+  const position = stack.pop()
+  if (!position) return
+  const target = position.tabId ? state.tabs.find(tab => tab.id === position.tabId) : origin
+  if (!target) return
+  const returnStack = direction === 'back' ? target.readingFuture : target.readingHistory
+  const from = currentSession.reading.position()
+  pushReadingPosition(returnStack, target === origin ? from : { ...from, tabId: origin.id })
+  target.readingMode = true
+  state.activeId = target.id
+  state.wysiwygColumns = position.column !== undefined
+  await nextTick()
+  if (currentSession?.id !== target.id || !isReading.value) return
+  const session = currentSession
+  runAfterReadingLayout(session, reader => {
+    restoreReadingPosition(session, position)
+    reader.activate()
+  })
+}
+
+function runAfterReadingLayout(session: EditorSession, action: (reader: ReadingDocument) => void): void {
+  const request = documentLinkRequest
+  const revision = activeTabRevision
+  const apply = () => {
+    if (request !== documentLinkRequest || revision !== activeTabRevision || currentSession !== session || !isReading.value || !session.reading) return
+    if (columnsActive.value && columnLayoutDirty) updateColumnPages()
+    session.reading.invalidate()
+    action(session.reading)
+  }
+  if (session.instance.editor.scrollPage?.isRendering) session.instance.once('muya-update-state-done', apply)
+  else apply()
 }
 
 function restoreReadingPosition(session: EditorSession, position: ReadingPosition): void {
@@ -2383,7 +2655,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  window.clearTimeout(codeCopyTimer)
+  window.clearTimeout(copyFeedbackTimer)
   saveReadingPlace()
   window.removeEventListener('beforeunload', saveReadingPlace)
   document.body.classList.remove('is-reading-mode')
@@ -2452,7 +2724,7 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
         源码       —— 只显示源码编辑器
       源码预览与源码共用同一个 textarea，避免两份内容源不同步。
     -->
-    <div v-if="isReading" class="reading-copy-feedback" role="status" aria-atomic="true"><span v-if="codeCopyFeedback">{{ t(codeCopyFeedback) }}</span></div>
+    <div v-if="isReading || copyFeedback.startsWith('tableCopy.')" class="reading-copy-feedback" role="status" aria-atomic="true" :data-feedback="copyFeedback"><span v-if="copyFeedback">{{ t(copyFeedback) }}</span></div>
     <div v-if="columnsActive" class="columns-sheets" aria-hidden="true">
       <span class="columns-sheet" />
       <span v-if="columnsPages > 1" class="columns-sheet" />
@@ -2538,6 +2810,7 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
       v-if="editorMenu.visible"
       ref="menuRef"
       class="editor-ctx"
+      :class="{ 'has-table-actions': menuCell }"
       :style="{ left: `${editorMenu.x}px`, top: `${editorMenu.y}px` }"
     >
       <template v-for="(item, i) in editorMenuItems" :key="i">
@@ -2547,6 +2820,7 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
         <button
           v-else
           class="ctx-item"
+          :data-command="item.command"
           @mousedown.prevent
           @click="runEditorMenuCommand(item.command)"
         >
@@ -2924,6 +3198,7 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
   font-size: 12px;
 }
+.editor-ctx.has-table-actions { max-height: 100vh; overflow-y: auto; box-sizing: border-box; }
 .ctx-item {
   display: block;
   width: 100%;
@@ -2974,8 +3249,12 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
 .columns-pager button:disabled { opacity: .3; cursor: default; }
 .columns-flow { margin-right: 4px; }
 .columns-pager .reading-resume { padding: 3px 8px; font-size: 13px; }
-.reading-scroll :deep(.mu-hide.mu-remove) { display: none !important; }
+.reading-scroll :deep(.mu-link .mu-remove), .reading-scroll :deep(.mu-link-marker), .reading-scroll :deep(.mu-hide.mu-remove) { display: none !important; }
+@media (max-width: 760px) {
+  .reading-scroll:not(.is-columns) :deep(.mu-container) { padding-inline: 24px; }
+}
 .reading-scroll :deep(.mu-container), .reading-scroll :deep(.mu-content) { cursor: text; user-select: text; }
+.reading-scroll :deep(.mu-link), .reading-scroll :deep(a[href]) { cursor: pointer; }
 .reading-scroll :deep(.mu-copy-header-link), .reading-scroll :deep(.mu-fold-toggle), .reading-scroll :deep(.mu-code-copy:not([data-reading-copy-title])), .reading-scroll :deep(.mu-language-input) { display: none !important; }
 .reading-scroll :deep(.mu-code-copy[data-reading-copy-title]) {
   display: grid; place-items: center; width: 26px; height: 26px; cursor: pointer; user-select: none;
