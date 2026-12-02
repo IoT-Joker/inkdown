@@ -22,6 +22,12 @@ const buf = fs.readFileSync(asar)
  * 注意不要用 import 路径（打包时会被内联，字符串消失）或纯类型名（编译后不存在）。
  */
 const FEATURES = [
+  // 1.5.0 新增
+  ['FileDiffDialog', '文件差异对比对话框'],
+  ['tableClipboard', '表格复制'],
+  ['localLink', '本地链接处理'],
+  ['closedTabs', '已关闭标签'],
+  // 1.4.0（保留，确认没有回退）
   ['restoreRecovery', '恢复记录重构：新的恢复入口'],
   ['finishRecovery', '恢复记录重构：退出同步屏障'],
   ['deferredSessionFiles', '文件关联启动时的会话延迟'],
