@@ -113,6 +113,21 @@ async function check(directory) {
       closedTest.source.setSelectionRange(310, 330, 'backward')
       closedTest.sourceScroll.scrollTop = 550
     })
+    // Each tab owns its viewport and selection, even when switching several
+    // times before Vue commits another frame.
+    await evaluate(() => {
+      const { app } = closedTest
+      const doc = app.activeTab().id
+      const other = app.tabs().find(t => t.title === 'other.md').id
+      app.setActive(other)
+      app.setActive(doc)
+      app.setActive(other)
+    })
+    await wait(() => closedTest.source.value === '# Other\n', 'source switched to other')
+    await evaluate(() => closedTest.app.setActive(closedTest.app.tabs().find(t => t.title === 'chapters.md').id))
+    await wait(() => closedTest.sourceScroll.scrollTop === 550, mode + ' live scroll restoration')
+    assert.deepEqual(await evaluate(() => [closedTest.source.selectionStart,
+      closedTest.source.selectionEnd, closedTest.source.selectionDirection]), [310, 330, 'backward'])
     await command('file:closeTab')
     await command('view:toggleSource')
     await command('file:reopenClosed')
@@ -175,7 +190,7 @@ async function check(directory) {
   fs.writeFileSync(large, Array.from({ length: 2250 }, (_, i) => 'Paragraph ' + i + '.').join('\n\n'))
   await command('view:toggleSource') // source -> wysiwyg
   await open(large)
-  await wait(() => document.querySelector('.editor-scroll .mu-container')?.childElementCount >= 2250, 'last batch before close')
+  await wait(() => window.__inkdownMuya.domNode.querySelector('.mu-container')?.childElementCount >= 2250, 'last batch before close')
   const tail = await evaluate(() => {
     closedTest.scroller.scrollTop = closedTest.scroller.scrollHeight - 1600
     closedTest.tail = closedTest.scroller.scrollTop
@@ -184,9 +199,97 @@ async function check(directory) {
   assert.ok(tail > 20000)
   await command('file:closeTab')
   await command('file:reopenClosed')
-  await wait(() => document.querySelector('.editor-scroll .mu-container')?.childElementCount >= 2250, 'last batch after reopen')
+  await wait(() => window.__inkdownMuya.domNode.querySelector('.mu-container')?.childElementCount >= 2250, 'last batch after reopen')
   await wait(() => Math.abs(closedTest.scroller.scrollTop - closedTest.tail) <= 2, 'restored position near document end')
   console.log('PASS long document restores the final viewport after batched rendering')
+
+  await evaluate(() => {
+    const { app } = closedTest
+    closedTest.longId = app.activeTab().id
+    closedTest.longRoot = window.__inkdownMuya.domNode
+    closedTest.altId = app.tabs().find(t => t.title === 'chapters.md').id
+    app.setActive(closedTest.altId)
+  })
+  await wait(() => !closedTest.longRoot.checkVisibility(), 'parked document is hidden')
+  assert.equal(await evaluate(() => {
+    const root = closedTest.longRoot
+    root.focus()
+    return root.isConnected && !root.contains(document.activeElement) &&
+      root.parentElement.offsetHeight === 0 && closedTest.scroller.scrollHeight < closedTest.tail
+  }), true)
+  // A hidden Chromium surface throttles rAF to 1 Hz even with timers enabled.
+  win.setOpacity(0)
+  win.showInactive()
+  const times = await evaluate(async () => {
+    const { app, longId, altId } = closedTest
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+    const durations = []
+    for (let i = 0; i < 12; i++) {
+      const start = performance.now()
+      app.setActive(i % 2 ? altId : longId)
+      await frame()
+      await frame()
+      durations.push(Math.round(performance.now() - start))
+    }
+    app.setActive(longId)
+    app.setActive(altId)
+    app.setActive(longId)
+    return durations
+  })
+  await wait(() => Math.abs(closedTest.scroller.scrollTop - closedTest.tail) <= 2, 'rapid round trip')
+  assert.equal(await evaluate(() => closedTest.longRoot === window.__inkdownMuya.domNode &&
+    closedTest.longRoot.checkVisibility() && !closedTest.longRoot.isContentEditable &&
+    document.querySelectorAll('.editor-session:not([aria-hidden])').length === 1), true)
+  console.log('PASS warm switches reuse the live document and restore its own viewport (two frames, ms)', times)
+  for (let i = 0; i < 3; i++) {
+    const next = path.join(directory, 'eviction-' + i + '.md')
+    fs.writeFileSync(next, '# Short ' + i + '\n')
+    await open(next)
+  }
+  assert.equal(await evaluate(() => !closedTest.longRoot.isConnected &&
+    document.querySelectorAll('.editor-session').length <= 3), true)
+  await evaluate(() => closedTest.app.setActive(closedTest.longId))
+  await wait(() => Math.abs(closedTest.scroller.scrollTop - closedTest.tail) <= 2, 'evicted tab restore')
+  assert.equal(await evaluate(() => window.__inkdownMuya.domNode !== closedTest.longRoot &&
+    window.__inkdownMuya.domNode.querySelector('.mu-container').childElementCount === 2250), true)
+  console.log('PASS cold return after cache eviction restores the final viewport')
+
+  // Identical text does not trigger a v-model change when the active tab changes.
+  // The selection and any input immediately before switching still belong to the sender.
+  await command('view:toggleSource')
+  await command('view:toggleSource')
+  const twin = path.join(directory, 'same.md')
+  fs.copyFileSync(large, twin)
+  await wait(() => closedTest.source.offsetHeight > 2000, 'first source document')
+  await evaluate(() => {
+    closedTest.source.setSelectionRange(40, 44, 'forward')
+    closedTest.sourceScroll.scrollTop = 320
+  })
+  await open(twin)
+  await wait(() => closedTest.source.offsetHeight > 2000, 'identical source documents')
+  await evaluate(() => {
+    const { app, source, sourceScroll, longId } = closedTest
+    closedTest.twinId = app.activeTab().id
+    source.setSelectionRange(94, 105, 'backward')
+    sourceScroll.scrollTop = 860
+    app.setActive(longId)
+  })
+  assert.deepEqual(await evaluate(() => [closedTest.source.selectionStart, closedTest.source.selectionEnd,
+    closedTest.sourceScroll.scrollTop]), [40, 44, 320])
+  await evaluate(() => {
+    const { app, source, twinId } = closedTest
+    source.value = 'last keystroke\n' + source.value
+    source.dispatchEvent(new Event('input', { bubbles: true }))
+    app.setActive(twinId)
+  })
+  await wait(() => closedTest.sourceScroll.scrollTop === 860, 'same-text tab restoration')
+  assert.deepEqual(await evaluate(() => {
+    const { app, source, longId } = closedTest
+    const sender = app.tabs().find(t => t.id === longId)
+    return [sender.content.startsWith('last keystroke'), app.activeTab().content === app.activeTab().savedContent,
+      source.selectionStart, source.selectionEnd, source.selectionDirection]
+  }), [true, true, 94, 105, 'backward'])
+  console.log('PASS synchronous source input and identical document selections')
 
   fs.writeFileSync(path.join(directory, 'passed'), 'ok')
   app.exit(0)

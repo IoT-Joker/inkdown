@@ -2,7 +2,7 @@ import { app, BrowserWindow } from 'electron'
 import { resolve } from 'node:path'
 import { registerIpc } from './ipc'
 import { buildAppMenu, loadShortcutOverrides } from './menu'
-import { createWindow } from './window'
+import { createWindow, registerTabWindowIpc } from './window'
 import { loadLocale } from './locale'
 
 /** 进程启动时刻，用于 INKDOWN_PERF_PROBE 的冷启动计时。 */
@@ -1020,6 +1020,7 @@ app.whenReady().then(async () => {
   await loadLocale()
   loadShortcutOverrides()
   registerIpc()
+  registerTabWindowIpc()
   buildAppMenu()
   const win = createWindow()
 

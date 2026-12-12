@@ -40,11 +40,12 @@ function onOutlineClick(index: number): void {
     if (line != null) window.dispatchEvent(new CustomEvent('inkdown:goto-line', { detail: { line: line + 1 } }))
     return
   }
-  const headings = document.querySelectorAll('.mu-container > .mu-atx-heading, .mu-container > .mu-setext-heading')
-  const el = headings[index] as HTMLElement | undefined
+  const muya = (window as unknown as { __inkdownMuya?: { domNode: HTMLElement; revealElement(e: Element): void } }).__inkdownMuya
+  if (!muya) return
+  const headings = muya.domNode.querySelectorAll<HTMLElement>('.mu-container > .mu-atx-heading, .mu-container > .mu-setext-heading')
+  const el = headings[index]
   if (!el) return
-  const muya = (window as unknown as { __inkdownMuya?: { revealElement(e: Element): void } }).__inkdownMuya
-  muya?.revealElement(el)
+  muya.revealElement(el)
   el.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 

@@ -41,7 +41,23 @@ export class DeferredDiagrams {
       : Date.now()
   }
 
-  constructor(private root: HTMLElement) {
+  private active = true
+
+  setActive(active: boolean): void {
+    if (this.active === active) return
+    this.active = active
+    // Visibility from a previously selected tab is stale until the next
+    // intersection update. Avoid waking a background diagram on a quick switch.
+    if (active) {
+      for (const job of this.jobs.values()) {
+        job.visible = false
+        this.observer?.unobserve(job.target)
+        this.observer?.observe(job.target)
+      }
+    }
+  }
+
+  constructor(private root: HTMLElement, viewport = root.parentElement) {
     if (typeof IntersectionObserver === 'undefined') return
     this.observer = new IntersectionObserver(entries => {
       for (const entry of entries) {
@@ -49,7 +65,7 @@ export class DeferredDiagrams {
         if (job) job.visible = entry.isIntersecting
       }
       this.arm()
-    }, { root: root.parentElement, rootMargin: '240px' })
+    }, { root: viewport, rootMargin: '240px' })
     this.mutations = new MutationObserver(() => {
       for (const [target, job] of this.jobs) {
         if (!root.contains(target)) {
@@ -85,7 +101,7 @@ export class DeferredDiagrams {
   }
 
   private arm(): void {
-    if (this.disposed || this.running || this.cancelIdle || !this.root.isConnected) return
+    if (!this.active || this.disposed || this.running || this.cancelIdle || !this.root.isConnected) return
     if (![...this.jobs.values()].some(job => job.visible)) return
 
     // 滚动静止前不渲染：Mermaid 同步渲染会阻塞主线程数十毫秒，
@@ -108,7 +124,7 @@ export class DeferredDiagrams {
         window.clearTimeout(this.idleFallbackTimer)
         this.idleFallbackTimer = null
       }
-      if (this.disposed || !this.root.isConnected) return
+      if (!this.active || this.disposed || !this.root.isConnected) return
       // A wheel event can arrive after the idle callback was scheduled.
       if (DeferredDiagrams.now() - this.lastScrollAt < DeferredDiagrams.SCROLL_QUIET_MS) {
         this.arm()

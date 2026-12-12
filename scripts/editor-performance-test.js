@@ -15,7 +15,7 @@ if (!process.versions.electron) {
   const child = spawn(path.join(root,'node_modules/electron/dist/electron.exe'), [runner,'--user-data-dir='+path.join(output,'profile')], {cwd:root,env,stdio:'inherit'})
   const timer=setTimeout(()=>{child.kill();process.exitCode=1},90000)
   child.on('error',e=>{clearTimeout(timer);console.error(e);process.exitCode=1})
-  child.on('exit',code=>{clearTimeout(timer);console.log('Performance evidence: '+output);const result=path.join(output,'results.json');process.exitCode=code===0&&fs.existsSync(result)&&JSON.parse(fs.readFileSync(result,'utf8')).length>=15?0:1})
+  child.on('exit',code=>{clearTimeout(timer);console.log('Performance evidence: '+output);const result=path.join(output,'results.json');process.exitCode=code===0&&fs.existsSync(result)&&JSON.parse(fs.readFileSync(result,'utf8')).length>=18?0:1})
 } else {
   const {app,BrowserWindow,session}=require('electron')
   // Profiling never sends document fragments to remote diagram/update services.
@@ -127,6 +127,46 @@ if (!process.versions.electron) {
     await evaluate(()=>window.__inkdownCommands.execute('view:toggleColumns'))
     await wait(60)
     check('returning to single column removes the blocking wheel handler',await blockingWheels()===0)
+    // Editing preferences must not replace a long document just to change a CSS variable.
+    const preferences = await evaluate(async () => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+      const click = async selector => { document.querySelector(selector).click(); await frame() }
+      const editor = window.__inkdownMuya
+      const firstBlock = editor.domNode.querySelector('.mu-container').firstElementChild
+      const theme = () => [...document.body.classList].find(name => name.startsWith('theme-'))
+      const originalTheme = theme()
+      const originalSize = editor.options.fontSize
+      const calls = []
+      const original = editor.setOptions
+      editor.setOptions = function (options, render) {
+        calls.push({ keys: Object.keys(options), render })
+        return original.call(this, options, render)
+      }
+      try {
+        await click('.tab-settings')
+        await click('.theme-chip[aria-pressed="false"]')
+        const preview = theme() !== originalTheme
+        await click('.dialog .dismiss')
+        const restored = preview && theme() === originalTheme
+        await click('.tab-settings')
+        await click('.dialog-foot .primary')
+        const unchangedCalls = calls.splice(0)
+        await click('.tab-settings')
+        const input = document.querySelector('#pref-fontSize')
+        const size = originalSize === 18 ? 17 : 18
+        input.value = String(size)
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        await click('.dialog-foot .primary')
+        const live = calls.length === 1 && !calls[0].render && calls[0].keys.join() === 'fontSize' &&
+          editor.options.fontSize === size && firstBlock && editor.domNode.contains(firstBlock)
+        return { restored, unchangedCalls, live, calls }
+      } finally {
+        editor.setOptions = original
+      }
+    })
+    check('cancel restores the theme preview', preferences.restored)
+    check('unchanged preferences skip editor updates', preferences.unchangedCalls.length === 0, preferences.unchangedCalls)
+    check('font size applies without rebuilding the document', preferences.live, preferences.calls)
     debuggerApi.detach()
     fs.writeFileSync(path.join(process.env.INKDOWN_PERF_OUTPUT,'results.json'),JSON.stringify(checks,null,2))
     app.exit(checks.every(x=>x.pass)?0:1)

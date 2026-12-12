@@ -225,7 +225,12 @@ export class ReadingDocument {
       for (const record of records) {
         if (record.type === 'childList') {
           for (const node of record.addedNodes) if (node instanceof HTMLElement) this.lock(node)
-        } else if ((record.attributeName === 'contenteditable' || record.attributeName === 'disabled') && record.target instanceof HTMLElement) this.lock(record.target)
+        } else if (record.target instanceof HTMLElement && (
+          (record.attributeName === 'contenteditable' && record.target.getAttribute('contenteditable') !== 'false') ||
+          (record.attributeName === 'disabled' && !record.target.hasAttribute('disabled'))
+        )) {
+          this.lock(record.target)
+        }
         const element = record.target instanceof Element ? record.target : record.target.parentElement
         if (!element?.closest('.mu-line-numbers-rows') && record.attributeName !== 'contenteditable' && record.attributeName !== 'disabled') layout = true
       }
@@ -244,11 +249,15 @@ export class ReadingDocument {
   private lockedEditable = new Map<HTMLElement, string | null>()
   /** 被禁用的表单控件，退出阅读时还原。 */
   private lockedDisabled: HTMLElement[] = []
+  private lockDirty = true
 
   private lock(element: HTMLElement): void {
     // 只在阅读态锁定。非阅读态下不能动 contenteditable，
     // 否则编辑器会永久失去输入能力（所见即所得变得不可编辑）。
-    if (!this.options.active()) return
+    if (!this.options.active()) {
+      this.lockDirty = true
+      return
+    }
     const nodes = [element, ...element.querySelectorAll<HTMLElement>('[contenteditable],input,textarea,select,button')]
     for (const node of nodes) {
       // Muya already renders this anchor. Promote only a real code block's control.
@@ -283,6 +292,7 @@ export class ReadingDocument {
    * 表现就是「切回编辑了却打不了字」。
    */
   unlock(): void {
+    this.lockDirty = true
     if (this.hasCopyControls) {
       for (const button of this.root.querySelectorAll<HTMLElement>('[data-reading-copy-title]')) {
         button.title = button.dataset.readingCopyTitle!
@@ -306,8 +316,15 @@ export class ReadingDocument {
   }
 
   /** 同步只读状态：进入阅读锁定，退出阅读解锁。 */
-  syncReadOnly(reading: boolean): void {
+  syncReadOnly(reading: boolean, resuming = false): void {
     if (reading) {
+      // A detached tab can finish rendering offscreen. Reuse its locks only
+      // when the observer has seen no new controls and no mutations are pending.
+      if (resuming && !this.lockDirty && this.root.classList.contains('is-reading-document')) {
+        if (!this.mutations.takeRecords().length) return
+        this.invalidate()
+      }
+      this.lockDirty = false
       this.lock(this.root)
       this.root.classList.add('is-reading-document')
     } else {

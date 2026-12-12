@@ -100,7 +100,11 @@ describe('footnote block — backlink', () => {
         reference.id = `noteref-${identifier}`;
         const scrollIntoView = vi.fn();
         reference.scrollIntoView = scrollIntoView;
-        document.body.append(reference, block.domNode!);
+        // Another open document can use the same identifier.
+        const other = reference.cloneNode() as HTMLElement;
+        other.getBoundingClientRect = vi.fn(() => new DOMRect(0, 500, 1, 1));
+        muya.domNode.append(reference, block.domNode!);
+        document.body.append(other, muya.domNode);
 
         try {
             block.domNode!.querySelector<HTMLElement>(`.${CLASS_NAMES.MU_FOOTNOTE_BACKLINK}`)!.click();
@@ -108,8 +112,8 @@ describe('footnote block — backlink', () => {
             expect(muya.domNode.scrollTo).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' });
         }
         finally {
-            reference.remove();
-            block.domNode!.remove();
+            other.remove();
+            muya.domNode.remove();
         }
     });
 });

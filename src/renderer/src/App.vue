@@ -22,7 +22,7 @@ import {
 } from './composables/useCommands'
 import { useFile, pathKey, type FileComparison, type FileNotice } from './composables/useFile'
 import { useI18n, initLocale } from './composables/useI18n'
-import { loadSettings, loadRecent, loadSession, persistSession, settings, state, getActiveTab, isDirty, createTab, hasUnsavedTabs, tabLabel } from './store'
+import { closedTabEditor, type TabTransfer, STORAGE_KEY, loadSettings, loadRecent, loadSession, persistSession, settings, state, getActiveTab, isDirty, createTab, hasUnsavedTabs, tabLabel } from './store'
 import { restoreRecovery, persistRecovery, finishRecovery } from './store/recovery'
 
 const FileDiffDialog = defineAsyncComponent(() => import('./components/FileDiffDialog.vue'))
@@ -47,13 +47,14 @@ const editorRef = ref<InstanceType<typeof EditorHost> | null>(null)
 const { t } = useI18n()
 
 /** 自动保存：仅对已有磁盘路径的标签生效，避免频繁弹保存对话框。 */
+const receivingTab = ref(window.inkdown.detached)
 let autoSaveTimer: number | undefined
 let recoveryTimer: number | undefined
 watch(
-  () => [settings.autoSave, settings.autoSaveDelay, ...state.tabs.flatMap((t) => [t.id, t.content, t.savedContent])],
+  () => [receivingTab.value, settings.autoSave, settings.autoSaveDelay, ...state.tabs.flatMap((t) => [t.id, t.content, t.savedContent])],
   () => {
     if (autoSaveTimer) window.clearTimeout(autoSaveTimer)
-    if (!settings.autoSave) return
+    if (receivingTab.value || !settings.autoSave) return
     autoSaveTimer = window.setTimeout(async () => {
       if (!settings.autoSave) return
       for (const tab of state.tabs) {
@@ -68,7 +69,23 @@ watch(() => state.tabs.map((tab) => tab.filePath), (paths, previous = []) => {
   for (const path of previous) if (path && !paths.includes(path)) void window.inkdown.unwatch(path)
 })
 
+// All editor windows share these preferences. Apply only changed keys so
+// hiding the palette never rebuilds a second window's document.
+function onSharedStorage(event: StorageEvent): void {
+  if (event.key === 'inkdown-recent') return loadRecent()
+  if (event.key !== STORAGE_KEY || !event.newValue) return
+  let next: Record<string, unknown>
+  try { next = JSON.parse(event.newValue) } catch { return }
+  if (!next || typeof next !== 'object') return
+  const changed = (Object.keys(settings) as Array<keyof typeof settings>)
+    .filter(key => typeof next[key] === typeof settings[key] && next[key] !== settings[key])
+  if (!changed.length) return
+  Object.assign(settings, Object.fromEntries(changed.map(key => [key, next[key]])))
+  window.dispatchEvent(new CustomEvent('inkdown:settings-changed', { detail: changed }))
+}
+
 onBeforeUnmount(() => {
+  window.removeEventListener('storage', onSharedStorage)
   if (autoSaveTimer) window.clearTimeout(autoSaveTimer)
   if (recoveryTimer) window.clearTimeout(recoveryTimer)
 })
@@ -107,7 +124,7 @@ watch(
 )
 
 function onMenuCommand(id: string): void {
-  if (comparison.value) return
+  if (comparison.value || state.preferencesVisible) return
   void executeCommand(id)
 }
 
@@ -134,6 +151,7 @@ onMounted(async () => {
   persistShortcutOverrides()
   loadSettings()
   loadRecent()
+  window.addEventListener('storage', onSharedStorage)
   // 暴露应用级文件 API 与退出入口，供主进程端到端文件测试使用
   ;(window as unknown as Record<string, unknown>).__inkdownApp = {
     openPath,
@@ -216,10 +234,20 @@ onMounted(async () => {
     void openRequestedFile(path)
   })
 
-  const fileArg = await window.inkdown.takePendingFile()
+  const detached = window.inkdown.detached
+  const transfer = detached ? await window.inkdown.takeTab() as TabTransfer | undefined : undefined
+  const fileArg = detached ? null : await window.inkdown.takePendingFile()
   // 自动化测试需要干净的初始状态，此时不恢复上次会话
-  const skipRestore = !!window.inkdown.skipSessionRestore
-  if (fileArg) {
+  const skipRestore = detached || !!window.inkdown.skipSessionRestore
+  if (transfer) {
+    state.viewMode = transfer.view.mode
+    state.wysiwygColumns = transfer.view.columns
+    const tab = createTab(transfer.document)
+    if (tab.filePath) await window.inkdown.watch(tab.filePath)
+    await nextTick()
+    await closedTabEditor.restore?.(tab, transfer.view)
+    if (!await window.inkdown.tabReady()) return
+  } else if (fileArg) {
     // 因双击文件而启动时，上次会话的标签不立即打开，但路径要记下来，
     // 下次 persistSession 时合并进去，避免用户丢掉之前的标签
     if (!skipRestore) state.deferredSessionFiles = loadSession()?.files ?? []
@@ -236,6 +264,7 @@ onMounted(async () => {
     if (!state.tabs.length) createTab({ content: '' })
   }
 
+  receivingTab.value = false
   if (!skipRestore) {
     // 草稿恢复交给 recovery 模块：它负责读记录、与新会话去重，
     // 并且不会覆盖「崩溃后磁盘上已被改过」的文件
@@ -248,6 +277,8 @@ onMounted(async () => {
     if (recovered) state.notice = { text: t('notice.recoveredDrafts', { count: recovered }) }
   }
   if (!window.inkdown.skipSessionPersist) {
+    // Start the new owner's draft checkpoint before the old window retires its copy.
+    if (transfer && hasUnsavedTabs()) void persistRecovery()
     // 任一标签的路径/标题/内容变化都要落一次恢复记录（750ms 合并）
     watch(
       () => state.tabs.flatMap((tab) => [tab.id, tab.filePath, tab.title, tab.content, tab.savedContent]),
@@ -263,7 +294,7 @@ onMounted(async () => {
   }
 
   // 会话内容变化时记录，供下次启动恢复（测试可选择不记录，避免污染）
-  if (!window.inkdown.skipSessionPersist) {
+  if (!detached && !window.inkdown.skipSessionPersist) {
     watch(
       () => [state.activeId, ...state.tabs.map((t) => t.filePath), ...state.deferredSessionFiles],
       () => persistSession(),

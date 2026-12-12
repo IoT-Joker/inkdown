@@ -11,7 +11,8 @@
 
 /* 浅色（接近 Typora 的 Github 主题） */
 :root,
-body.theme-light {
+body.theme-light,
+.theme-swatch.theme-light {
   /* 外壳 */
   --ty-bg: #ffffff;
   --ty-text: #24292f;
@@ -51,7 +52,8 @@ body.theme-light {
   --float-shadow: 0 0 0 1px rgba(15, 15, 15, 0.04), 0 4px 12px rgba(15, 15, 15, 0.1);
 }
 
-body.theme-dark {
+body.theme-dark,
+.theme-swatch.theme-dark {
   /* 外壳 */
   --ty-bg: #1e1e1e;
   --ty-text: #e0e0e0;
@@ -98,7 +100,8 @@ body.theme-dark {
   --float-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 6px 18px rgba(0, 0, 0, 0.42);
 }
 
-body.theme-github {
+body.theme-github,
+.theme-swatch.theme-github {
   /* 外壳 */
   --ty-bg: #ffffff;
   --ty-text: #1f2328;
@@ -139,7 +142,8 @@ body.theme-github {
 }
 
 /* 报刊：偏暖的纸张底色，适合长文阅读 */
-body.theme-newsprint {
+body.theme-newsprint,
+.theme-swatch.theme-newsprint {
   /* 外壳 */
   --ty-bg: #fbfaf7;
   --ty-text: #2f2a24;
@@ -180,7 +184,8 @@ body.theme-newsprint {
 }
 
 /* 夜间：低饱和深色，减少蓝光 */
-body.theme-night {
+body.theme-night,
+.theme-swatch.theme-night {
   /* 外壳 */
   --ty-bg: #16161a;
   --ty-text: #d0cec9;

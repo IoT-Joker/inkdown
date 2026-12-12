@@ -64,6 +64,8 @@ export const DEFAULT_SHORTCUTS: CommandShortcut[] = [
   { id: 'file:saveAs', keys: 'Ctrl+Shift+S' },
   { id: 'file:closeTab', keys: 'Ctrl+W' },
   { id: 'file:reopenClosed', keys: 'Ctrl+Shift+T' },
+  { id: 'file:nextTab', keys: 'Ctrl+Tab' },
+  { id: 'file:previousTab', keys: 'Ctrl+Shift+Tab' },
   { id: 'app:preferences', keys: 'Ctrl+,' },
   { id: 'edit:undo', keys: 'Ctrl+Z' },
   { id: 'edit:redo', keys: 'Ctrl+Shift+Z' },
@@ -111,7 +113,11 @@ export const DEFAULT_SHORTCUTS: CommandShortcut[] = [
 export const SHORTCUT_STORAGE_KEY = 'inkdown-shortcuts'
 
 export function shortcutFor(id: string): string {
-  return shortcutOverrides[id] ?? DEFAULT_SHORTCUTS.find((item) => item.id === id)?.keys ?? ''
+  if (shortcutOverrides[id]) return shortcutOverrides[id]
+  const keys = DEFAULT_SHORTCUTS.find((item) => item.id === id)?.keys ?? ''
+  // Respect bindings saved before the tab cycling defaults were added.
+  if ((id === 'file:nextTab' || id === 'file:previousTab') && Object.values(shortcutOverrides).includes(keys)) return ''
+  return keys
 }
 
 /** 界面提示用的快捷键文本：持久化和菜单仍使用 Electron accelerator。 */
@@ -158,8 +164,7 @@ const COMMAND_LABEL_KEYS: Record<string, string> = {
   'help:feedback': 'menu.help.feedback',
   'help:checkUpdate': 'menu.help.update',
   'file:openRecent': 'menu.file.recent',
-  'file:clearRecent': 'menu.file.clearRecent',
-  'file:saveAll': 'menu.file.save'
+  'file:clearRecent': 'menu.file.clearRecent'
 }
 
 /** 取命令显示名对应的 i18n 词条；没有专用映射时按 menu group/action 推导。 */
@@ -330,6 +335,13 @@ export function installShortcutDispatcher(): () => void {
   return () => window.removeEventListener('keydown', onKeydown)
 }
 
+function cycleTab(direction: 1 | -1): void {
+  const { tabs, activeId } = state
+  const index = tabs.findIndex(tab => tab.id === activeId)
+  if (index < 0 || tabs.length < 2) return
+  state.activeId = tabs[(index + direction + tabs.length) % tabs.length].id
+}
+
 let pendingReopen: Promise<void> = Promise.resolve()
 
 async function reopenClosedTab(): Promise<void> {
@@ -488,6 +500,8 @@ export function registerGlobalCommands(): void {
     'file:new': () => {
       createTab({ content: '' })
     },
+    'file:nextTab': () => cycleTab(1),
+    'file:previousTab': () => cycleTab(-1),
     'file:reopenClosed': () => {
       pendingReopen = pendingReopen.then(reopenClosedTab, reopenClosedTab)
       return pendingReopen

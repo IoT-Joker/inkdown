@@ -155,7 +155,7 @@ const palette: Record<LocaleCode, Dict> = {
 const orbDict: Record<LocaleCode, Dict> = {
   'zh-CN': {
     'orb.title': '快速插入',
-    'orb.hint': '悬停展开，拖动可移动',
+    'orb.hint': '悬停展开，拖动可移动，右键关闭',
     'orb.dragging': '拖动中 · 松开后移动位置',
     'orb.heading': '标题',
     'orb.text': '文字',
@@ -220,7 +220,7 @@ const orbDict: Record<LocaleCode, Dict> = {
   },
   en: {
     'orb.title': 'Quick insert',
-    'orb.hint': 'Hover to open, drag to move',
+    'orb.hint': 'Hover to open, drag to move, right-click to hide',
     'orb.dragging': 'Dragging · release to move',
     'orb.heading': 'Heading',
     'orb.text': 'Text',
@@ -306,6 +306,8 @@ const fileSafety: Record<LocaleCode, Dict> = {
     'recovery.writeError': '未能更新恢复草稿。请保存文档，或检查磁盘空间后重试。',
     'recovery.retry': '重试',
     'recovery.finishError': '退出时未能清理部分恢复草稿，下次启动时可能会再次显示。',
+    'pref.orbEnabled': '显示工具圆盘',
+    'orb.disabled': '工具圆盘已关闭，可在「偏好设置 → 外观」重新开启。',
     'pref.orbOpacity': '圆盘不透明度',
     'pref.orbFontSize': '圆盘字号',
     'pref.orbAnimations': '圆盘展开动画'
@@ -330,6 +332,8 @@ const fileSafety: Record<LocaleCode, Dict> = {
     'recovery.writeError': 'Could not update recovery drafts. Save your documents, or check disk space and retry.',
     'recovery.retry': 'Retry',
     'recovery.finishError': 'Some recovery drafts could not be cleared on exit. They may reappear next time.',
+    'pref.orbEnabled': 'Show tool palette',
+    'orb.disabled': 'Tool palette hidden. Enable it in Preferences → Appearance.',
     'pref.orbOpacity': 'Palette opacity',
     'pref.orbFontSize': 'Palette font size',
     'pref.orbAnimations': 'Palette animation'
@@ -369,6 +373,8 @@ const printDict: Record<LocaleCode, Dict> = {
     'file.largeCancel': '取消',
     'tab.documents': '打开的文档',
     'tab.pathMenu': '文档标签菜单',
+    'tab.newWindow': '在新窗口打开',
+    'tab.transferFailed': '未能移到新窗口，原标签已保留。',
     'tab.copyPath': '复制文件路径',
     'tab.pathCopied': '路径已复制',
     'tab.copyPathFailed': '无法复制文件路径，请重试。',
@@ -378,7 +384,17 @@ const printDict: Record<LocaleCode, Dict> = {
     'session.restoreMore': '继续恢复（剩余 {count}）',
     'file.openFailed': '无法打开 {name}。{error}',
     'pref.openInReadingMode': '打开文档时进入阅读模式',
-    'pref.openInReadingModeHint': '新建的空文档仍为编辑状态'
+    'pref.openInReadingModeHint': '新建的空文档仍为编辑状态',
+    'pref.shellNew.title': '右键新建 Markdown 文档',
+    'pref.shellNew.enabled': '可在桌面或文件夹空白处右键 → 新建 → Markdown 文档。',
+    'pref.shellNew.disabled': '添加后可从 Windows 的「新建」菜单创建空白 .md 文件。',
+    'pref.shellNew.external': 'Windows 已有 Markdown 新建菜单，由其他程序或系统设置管理。',
+    'pref.shellNew.unassociated': '请先在 Windows 默认应用中为 .md 选择打开方式，再重新打开偏好设置。',
+    'pref.shellNew.unsupported': '此功能适用于 Windows。',
+    'pref.shellNew.working': '正在读取或更新 Windows 菜单…',
+    'pref.shellNew.error': '无法读取或更新 Windows 菜单，请重试。',
+    'pref.shellNew.add': '添加到菜单',
+    'pref.shellNew.remove': '从菜单移除'
   },
   en: {
     'menu.file.print': 'Print…',
@@ -389,6 +405,8 @@ const printDict: Record<LocaleCode, Dict> = {
     'file.largeCancel': 'Cancel',
     'tab.documents': 'Open documents',
     'tab.pathMenu': 'Document tab menu',
+    'tab.newWindow': 'Open in New Window',
+    'tab.transferFailed': 'Could not move the tab. The original tab was kept.',
     'tab.copyPath': 'Copy file path',
     'tab.pathCopied': 'Path copied',
     'tab.copyPathFailed': 'Could not copy the file path. Try again.',
@@ -398,7 +416,17 @@ const printDict: Record<LocaleCode, Dict> = {
     'session.restoreMore': 'Restore more ({count} left)',
     'file.openFailed': 'Could not open {name}. {error}',
     'pref.openInReadingMode': 'Open documents in reading mode',
-    'pref.openInReadingModeHint': 'New empty documents stay editable'
+    'pref.openInReadingModeHint': 'New empty documents stay editable',
+    'pref.shellNew.title': 'New Markdown document in Windows',
+    'pref.shellNew.enabled': 'Right-click the desktop or a folder background and choose New → Markdown Document.',
+    'pref.shellNew.disabled': 'Add an item to the Windows New menu to create blank .md files.',
+    'pref.shellNew.external': 'The Markdown entry is already managed by Windows or another app.',
+    'pref.shellNew.unassociated': 'Choose a default app for .md in Windows Settings, then reopen Preferences.',
+    'pref.shellNew.unsupported': 'Available on Windows.',
+    'pref.shellNew.working': 'Reading or updating the Windows menu…',
+    'pref.shellNew.error': 'Could not read or update the Windows menu. Try again.',
+    'pref.shellNew.add': 'Add to menu',
+    'pref.shellNew.remove': 'Remove from menu'
   }
 }
 

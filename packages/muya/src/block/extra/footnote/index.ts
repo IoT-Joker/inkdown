@@ -38,7 +38,7 @@ class Footnote extends Parent {
         backlink.addEventListener('click', (event) => {
             event.preventDefault();
             event.stopPropagation();
-            const target = document.getElementById(`noteref-${footnote.meta.identifier}`);
+            const target = muya.domNode.querySelector<HTMLElement>(`#${CSS.escape('noteref-' + footnote.meta.identifier)}`);
             if (target)
                 scrollWithinEditor(muya.domNode, target);
         });

@@ -35,7 +35,7 @@ interface HtmlLabel {
   y: number
 }
 
-const emit = defineEmits<{ insert: [id: string] }>()
+const emit = defineEmits<{ insert: [id: string]; disable: [] }>()
 
 const open = ref(false)
 const activeRoot = ref<OrbItem | null>(null)
@@ -569,6 +569,8 @@ onBeforeUnmount(() => {
   <div
     ref="wrapRef"
     class="orb-wrap"
+    @mousedown.prevent
+    @contextmenu.prevent.stop="emit('disable')"
     :class="{ 'no-motion': !settings.orbAnimations }"
     :style="wrapStyle"
     :data-dragging="dragging"

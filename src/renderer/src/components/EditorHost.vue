@@ -5,6 +5,7 @@ import { generateGithubSlug, type IPublicCursorInput } from '@muyajs/core'
 import { registerCommands, registerGlobalCommands, executeCommand, hasCommand, listCommandIds, dispatchReadingShortcut } from '../composables/useCommands'
 import { exportHtml, exportPdf, exportDocxFile, buildHtmlForCheck, renderPreviewHtml, printDocument } from '../composables/useExport'
 import { useI18n } from '../composables/useI18n'
+import { pastePlainText } from '@muyajs/core/clipboard/paste'
 import BlockOrb from './BlockOrb.vue'
 import { TextHistory, editSource, replaceRange, textMatches, replaceTextMatch, lineOffsets, offsetIndex, type TextSnapshot } from '../editor/sourceEditing'
 import { lexBlock } from '@muyajs/core/utils/marked/lexBlock'
@@ -21,7 +22,7 @@ import { resolveExportImageSrc } from '@muyajs/core/utils/fileUrl'
 
 // 供主进程端到端自检调用
 ;(window as unknown as Record<string, unknown>).__inkdownExport = { buildHtmlForCheck }
-import { getActiveTab, isDirty, pushRecent, state, settings, type Tab } from '../store'
+import { getActiveTab, isDirty, persistSettings, pushRecent, state, settings, type Tab } from '../store'
 import { baseName, pathKey } from '../composables/useFile'
 import { closedTabEditor, type ClosedTabView } from '../store'
 import { ReadingPlaces, type ReadingBookmark } from '../editor/readingPosition'
@@ -50,9 +51,11 @@ function applySourceEdit(snapshot: TextSnapshot): void {
   if (!ta) return
   sourceHistory()?.record(sourceSnapshot())
   sourceHistory()?.record(snapshot)
+  const owner = activeTab.value
   ta.value = snapshot.text
   state.sourceContent = snapshot.text
   nextTick(() => {
+    if (activeTab.value !== owner || (!isSource.value && !isSplit.value)) return
     ta.focus()
     ta.setSelectionRange(snapshot.start, snapshot.end)
     onSourceCaretMove()
@@ -83,7 +86,9 @@ async function copyReadingCode(button: HTMLElement): Promise<void> {
   showCopyFeedback(feedback)
 }
 
-watch(locale, () => currentSession?.reading?.refreshCopyCodeLabels())
+watch(locale, () => {
+  for (const session of editorSessions.values()) session.reading?.refreshCopyCodeLabels()
+})
 let muya: Muya | null = null
 let suppress = false
 /** 源码模式的等宽字体回退栈（通过 CSS 变量传给样式，避免 v-bind 依赖构建插件） */
@@ -92,9 +97,11 @@ const CODE_FONT_FALLBACK =
 /** 各标签页的光标与滚动位置，切回时恢复。 */
 interface EditorSession {
   id: string
+  layer: HTMLDivElement
   instance: Muya
   diagrams: DeferredDiagrams
   reading: ReadingDocument | null
+  outline?: typeof state.outline
   content: string
   markdown: string
   cursor: IPublicCursorInput | null
@@ -105,6 +112,9 @@ interface EditorSession {
 }
 const editorSessions = new Map<string, EditorSession>()
 let currentSession: EditorSession | null = null
+// Until Vue has committed a switch, the shared scroll container / textarea
+// still reports the previous tab's coordinates.
+let pendingViewId: string | null = null
 let cursorTimer: number | null = null
 /**
  * 字数统计与大纲刷新的防抖计时器。
@@ -145,6 +155,21 @@ function destroySession(session: EditorSession): void {
   session.reading?.dispose()
   session.diagrams.dispose()
   session.instance.destroy()
+  session.layer.remove()
+}
+
+// Keep the layout tree of a finished document. A detached, unfinished page
+// pauses Muya's batch pump until resumeRendering() on its next activation.
+function parkSession(session: EditorSession): void {
+  session.instance.hideAllFloatTools()
+  sessionEvents(session, false)
+  session.diagrams.setActive(false)
+  const active = document.activeElement
+  if (active instanceof HTMLElement && session.layer.contains(active)) active.blur()
+  const selection = document.getSelection()
+  if (selection?.anchorNode && session.layer.contains(selection.anchorNode)) selection.removeAllRanges()
+  if (session.instance.editor.scrollPage?.isRendering) session.layer.remove()
+  else session.layer.setAttribute('aria-hidden', 'true')
 }
 
 function sessionEvents(session: EditorSession, active: boolean): void {
@@ -336,7 +361,7 @@ function saveReadingPlace(): void {
   const visit = readingVisit
   const session = currentSession
   const scroller = editorScrollRef.value
-  if (!visit || !session?.reading || visit.id !== session.id || !scroller) return
+  if (!visit || !session?.reading || visit.id !== session.id || pendingViewId === visit.id || !scroller) return
   // A synchronous tab/mode watcher runs before Vue changes the outgoing DOM.
   const pages = scroller.classList.contains('is-columns') && columnStride.value > 0
     ? { step: columnStride.value, last: columnsLastStart.value } : null
@@ -423,10 +448,13 @@ function cancelPreviewRefresh(): void {
  */
 function resizeSourceEditorNow(): void {
   const ta = sourceRef.value
-  if (!ta) return
+  if (!ta || (!isSource.value && !isSplit.value)) return
+  // The temporary 'auto' height clamps the host's scrollTop to zero.
+  const scroll = ta.closest('.source-scroll')
+  const top = scroll?.scrollTop ?? 0
   ta.style.height = 'auto'
-  // Read and write once; every assignment to scrollHeight forces layout.
   ta.style.height = `${ta.scrollHeight}px`
+  if (scroll && top) scroll.scrollTop = top
 }
 
 /** Coalesce resize requests into one layout pass per frame. */
@@ -620,8 +648,44 @@ function syncPreviewToCursor(): void {
   scroller.scrollTo({ top: Math.max(0, top), behavior: 'auto' })
 }
 
+function countWords(markdown: string): number {
+  return (markdown.match(/[\u4e00-\u9fa5]|[A-Za-z0-9_'-]+/g) || []).length
+}
+
+// One selection read per frame, scoped to the visible editor (other tabs may be cached).
+let selectionFrame = 0
+function scheduleSelectionCount(): void {
+  if (selectionFrame) return
+  selectionFrame = requestAnimationFrame(() => {
+    selectionFrame = 0
+    let text = ''
+    const source = sourceRef.value
+    if (source && (isSource.value || isSplit.value) && document.activeElement === source) {
+      if (source.selectionStart !== source.selectionEnd) {
+        text = source.value.slice(source.selectionStart, source.selectionEnd)
+      }
+    } else {
+      const root = isSplit.value ? previewRef.value : isSource.value ? null : muya?.domNode
+      const range = window.getSelection()
+      if (range && !range.isCollapsed && root?.contains(range.anchorNode) && root.contains(range.focusNode)) {
+        text = range.toString()
+      }
+    }
+    state.selectionWordCount = text ? countWords(text) : null
+  })
+}
+watch([activeTab, () => state.viewMode, isReading], () => {
+  state.selectionWordCount = null
+  scheduleSelectionCount()
+})
+
+const wordCounts = new WeakMap<Tab, { text: string; words: number }>()
 function updateCounts(markdown: string): void {
-  state.wordCount = (markdown.match(/[\u4e00-\u9fa5]|[A-Za-z0-9_'-]+/g) || []).length
+  const tab = activeTab.value
+  const cached = tab && wordCounts.get(tab)
+  const words = cached?.text === markdown ? cached.words : countWords(markdown)
+  if (tab && tab.content === markdown && cached?.text !== markdown) wordCounts.set(tab, { text: markdown, words })
+  state.wordCount = words
   state.charCount = markdown.length
 }
 
@@ -639,7 +703,7 @@ watch(
 
 watch(() => activeTab.value?.filePath, (path) => {
   setDocPathForImages(path ?? null)
-  if (isSplit.value) nextTick(refreshPreview)
+  if (isSplit.value && !pendingViewId) nextTick(refreshPreview)
 }, { immediate: true })
 
 /** Flush the outgoing document before changing instances; cached tabs retain their tree and history. */
@@ -713,6 +777,7 @@ function refreshOutline(): void {
     githubSlug: item.githubSlug,
     line: useLines ? lines[i] : undefined
   }))
+  if (currentSession && !muya.editor.scrollPage?.isRendering) currentSession.outline = state.outline
   currentSession?.reading?.invalidate()
   // 大纲变了（换文档/改标题），重新定位当前章节
   updateOutlineActive()
@@ -786,7 +851,7 @@ function updateOutlineActive(): void {
   const scroller = getScroller()
   if (!scroller) return
   const scrollerTop = scroller.getBoundingClientRect().top
-  const headings = readingHeadingElements(scroller)
+  const headings = readingHeadingElements(muya?.domNode ?? scroller)
   if (!headings.length) {
     state.outlineActiveIndex = -1
     return
@@ -903,23 +968,26 @@ function createEditorSession(tab: Tab | undefined): EditorSession | null {
   if (!mount) return null
   registerMuyaPlugins()
   setDocPathForImages(tab?.filePath ?? null)
+  const layer = document.createElement('div')
+  layer.className = 'editor-session'
   const el = document.createElement('div')
   el.className = 'muya-container'
-  mount.appendChild(el)
+  layer.appendChild(el)
+  mount.appendChild(layer)
   let diagrams: DeferredDiagrams
   const instance = new Muya(el, {
     ...buildMuyaOptions({ markdown: readingRenderMarkdown(tab?.content ?? '') }),
     scheduleDiagramRender: (target, render) => diagrams.schedule(target, render)
   })
-  diagrams = new DeferredDiagrams(instance.domNode)
-  const session: EditorSession = { id: tab?.id ?? '', instance, diagrams, reading: null, content: tab?.content ?? '', markdown: '', cursor: null, scrollTop: 0, scrollLeft: 0, columnStart: 0, suspended: false }
+  diagrams = new DeferredDiagrams(instance.domNode, mount)
+  const session: EditorSession = { id: tab?.id ?? '', layer, instance, diagrams, reading: null, content: tab?.content ?? '', markdown: '', cursor: null, scrollTop: 0, scrollLeft: 0, columnStart: 0, suspended: false }
   instance.init({ focus: false })
   sessionEvents(session, false)
   instance.hideAllFloatTools()
   const history = tab ? (tab.readingHistory ??= []) : []
   session.reading = new ReadingDocument(instance.domNode, mount, {
     active: () => currentSession === session && isReading.value,
-    headings: () => instance.getTOC().map(item => ({ slug: item.slug, githubSlug: item.githubSlug })),
+    headings: () => session.outline ?? instance.getTOC(),
     pages: () => columnsActive.value && columnStride.value > 0 ? { step: columnStride.value, last: columnsLastStart.value } : null,
     history,
     future: tab?.readingFuture,
@@ -938,6 +1006,7 @@ function createEditorSession(tab: Tab | undefined): EditorSession | null {
   session.markdown = instance.getMarkdown()
   sessionSettings.set(instance, settingsGeneration)
   instance.on('json-change', () => {
+    session.outline = undefined
     if (suppress) return
     const owner = state.tabs.find(tab => tab.id === session.id)
     if (!owner) return
@@ -974,6 +1043,7 @@ function createEditorSession(tab: Tab | undefined): EditorSession | null {
   // 大文档分批渲染完成：此时树结构才完整，补一次大纲刷新。
   // 载入时那次 refreshOutline 只看到首批渲染出的块，大纲会缺后半部分。
   instance.on('muya-update-state-done', () => {
+    session.outline = undefined
     if (currentSession !== session) return
     refreshOutline()
     if (state.findVisible && state.findKeyword) restoreSearchIfNeeded()
@@ -1023,22 +1093,19 @@ function activateEditor(tab: Tab): void {
     // 切走之前把待处理的字数/大纲刷新落定。
     // 否则防抖回调会在切换之后触发，用上一份文档的数据覆盖新标签的统计。
     flushCountsAndOutline()
-    if (currentSession) {
-      currentSession.instance.hideAllFloatTools()
-      sessionEvents(currentSession, false)
-      currentSession.instance.domNode.remove()
-    }
+    if (currentSession) parkSession(currentSession)
     next ??= createEditorSession(tab) ?? undefined
     if (!next) return
-    editorScrollRef.value.appendChild(next.instance.domNode)
+    if (!next.layer.isConnected) editorScrollRef.value.appendChild(next.layer)
+    next.layer.removeAttribute('aria-hidden')
+    next.diagrams.setActive(true)
     currentSession = next
     muya = next.instance
     ;(window as unknown as Record<string, unknown>).__inkdownMuya = muya
   }
   if (!next) return
-  if (!next.instance.domNode.isConnected) editorScrollRef.value.appendChild(next.instance.domNode)
   next.instance.editor.scrollPage?.resumeRendering()
-  next.instance.setFocusMode(false)
+  if (next.instance.options.focusMode) next.instance.setFocusMode(false)
   state.readingHeadingIndex = -1
   next.reading?.activate()
   observeColumnContent()
@@ -1050,20 +1117,14 @@ function activateEditor(tab: Tab): void {
     destroySession(expired)
     editorSessions.delete(id)
   }
-  if (sessionSettings.get(next.instance) !== settingsGeneration) {
-    suppress = true
-    next.instance.setOptions(buildMuyaOptions(), true)
-    suppress = false
-    next.markdown = next.instance.getMarkdown()
-    sessionSettings.set(next.instance, settingsGeneration)
-  }
-  syncEditorAccess(next)
+  if (sessionSettings.get(next.instance) !== settingsGeneration) applySessionSettings(next)
+  syncEditorAccess(next, true)
 }
 
-function syncEditorAccess(session: EditorSession): void {
+function syncEditorAccess(session: EditorSession, resuming = false): void {
   const reading = isReading.value
   sessionEvents(session, !reading && state.viewMode === 'wysiwyg')
-  session.reading?.syncReadOnly(reading)
+  session.reading?.syncReadOnly(reading, resuming)
   if (reading) session.instance.hideAllFloatTools()
 }
 
@@ -1079,6 +1140,7 @@ function loadTab(tab: Tab): void {
   activateEditor(tab)
   if (!muya || !currentSession) return
   if (currentSession.content !== tab.content) {
+    currentSession.outline = undefined
     suppress = true
     muya.setContent(readingRenderMarkdown(tab.content), false)
     suppress = false
@@ -1089,7 +1151,9 @@ function loadTab(tab: Tab): void {
     if (isReading.value) currentSession.reading?.syncReadOnly(true)
   }
   updateCounts(tab.content)
-  refreshOutline()
+  // Reuse a complete, unchanged outline when returning to a cached reading tab.
+  if (isReading.value && currentSession.outline) state.outline = currentSession.outline
+  else refreshOutline()
   // setContent 会清掉内核的搜索状态，切回来需要重新搜索
   restoreSearchIfNeeded()
 }
@@ -1117,10 +1181,11 @@ function captureClosedView(tab: Tab): ClosedTabView {
 }
 watch(() => state.activeId, (_, previous) => {
   const outgoing = state.tabs.find(tab => tab.id === previous)
-  if (outgoing?.filePath) lastTabViews.set(outgoing, captureClosedView(outgoing))
+  if (outgoing && pendingViewId !== previous) lastTabViews.set(outgoing, captureClosedView(outgoing))
 }, { flush: 'sync' })
 
-closedTabEditor.capture = tab => tab.id === state.activeId ? captureClosedView(tab) : lastTabViews.get(tab)
+closedTabEditor.capture = tab => tab.id === state.activeId && pendingViewId !== tab.id
+  ? captureClosedView(tab) : lastTabViews.get(tab)
 closedTabEditor.restore = async (tab, view) => {
   // Let the mode watcher mount/focus its editor and resize the source textarea first.
   await nextTick()
@@ -1129,13 +1194,8 @@ closedTabEditor.restore = async (tab, view) => {
   if (!stillActive() || !view.position) return
   const pos = view.position
   if (view.mode !== 'wysiwyg') {
-    const ta = sourceRef.value
-    if (!ta) return
-    ta.focus({ preventScroll: true })
-    if (view.selection) ta.setSelectionRange(view.selection.start, view.selection.end, view.selection.direction)
-    onSourceCaretMove()
-    const scroll = ta.closest('.source-scroll')
-    if (scroll) { scroll.scrollLeft = pos.left; scroll.scrollTop = pos.top }
+    sourceRef.value?.focus({ preventScroll: true })
+    restoreSourceView(tab, view)
     return
   }
   const session = currentSession
@@ -1163,13 +1223,35 @@ onBeforeUnmount(() => {
   delete closedTabEditor.restore
 })
 
+function restoreSourceView(tab: Tab, view = lastTabViews.get(tab)): void {
+  const ta = sourceRef.value
+  if (!ta) return
+  const selection = view?.selection
+  const position = view?.mode !== 'wysiwyg' ? view?.position : undefined
+  // Reuse the selection even for identical Markdown, where v-model never fires.
+  ta.setSelectionRange(selection?.start ?? 0, selection?.end ?? 0, selection?.direction)
+  onSourceCaretMove()
+  if (sourceResizeFrame != null) cancelAnimationFrame(sourceResizeFrame)
+  sourceResizeFrame = null
+  resizeSourceEditorNow()
+  const scroll = ta.closest('.source-scroll')
+  if (scroll) {
+    scroll.scrollLeft = position?.left ?? 0
+    scroll.scrollTop = position?.top ?? 0
+  }
+  updateCounts(tab.content)
+  refreshOutline()
+  if (state.findVisible && state.findKeyword) restoreSearchIfNeeded()
+}
+
 let activeTabRevision = 0
 watch(
   () => state.activeId,
   () => {
-    ++activeTabRevision
-    stashViewState()
+    const revision = ++activeTabRevision
+    if (!pendingViewId) stashViewState()
     const tab = activeTab.value
+    pendingViewId = tab?.id ?? null
     if (!tab) {
       if (currentSession) {
         destroySession(currentSession)
@@ -1180,14 +1262,33 @@ watch(
       }
       return
     }
-    if (isSource.value || isSplit.value) {
+    const mode = state.viewMode
+    const wasCached = editorSessions.has(tab.id)
+    if (mode !== 'wysiwyg') {
+      if (countsTimer != null) {
+        window.clearTimeout(countsTimer)
+        countsTimer = null
+        pendingCountsMarkdown = ''
+      }
       state.sourceContent = tab.content
-      sourceHistory()
+      if (sourceHistory()?.current.text !== tab.content) sourceHistories.delete(tab.id)
       if (isSplit.value) queuePreviewRefresh()
     } else {
       loadTab(tab)
-      nextTick(() => applyViewState(tab))
     }
+    nextTick(() => {
+      if (revision !== activeTabRevision) return
+      pendingViewId = null
+      if (state.viewMode !== mode || state.activeId !== tab.id) return
+      if (mode !== 'wysiwyg') {
+        restoreSourceView(tab)
+        return
+      }
+      // A tab evicted from the three live trees still has a lightweight snapshot.
+      const view = !wasCached && lastTabViews.get(tab)
+      if (view && view.mode === mode && view.position) void closedTabEditor.restore?.(tab, view)
+      else applyViewState(tab)
+    })
   },
   { flush: 'sync' }
 )
@@ -1238,15 +1339,23 @@ watch(
   }
 )
 
-      // 源码预览模式下编辑内容实时同步到标签，并刷新预览。
+// A switch in the same input turn replaces the shared textarea before Vue's
+// batched watchers run. Commit the text to its owner immediately. Keep the
+// history, preview and layout work batched so typing stays responsive.
+watch(() => state.sourceContent, text => {
+  if (!isSource.value && !isSplit.value) return
+  const owner = activeTab.value
+  if (owner && owner.content !== text) owner.content = text
+}, { flush: 'sync' })
+
 watch(
   () => state.sourceContent,
   (val) => {
     if (!isSource.value && !isSplit.value) return
     const tab = activeTab.value
     if (!tab) return
+    if (pendingViewId === tab.id && val === tab.content) return
     sourceHistory()?.record({ ...sourceSnapshot(), text: val })
-    tab.content = val
     scheduleCountsAndOutline(val)
     updateSourceLine()
     nextTick(resizeSourceEditor)
@@ -1433,7 +1542,7 @@ function onEditorContextMenu(e: MouseEvent): void {
   // 直接传给 contains 会抛 TypeError。这里先做类型判断。
   if (!(target instanceof Node) || !host.contains(target)) return
   // 表格拖拽条等浮层自己处理右键
-  if ((target as HTMLElement).closest?.('.mu-float-container')) return
+  if ((target as HTMLElement).closest?.('.mu-float-container, .orb-wrap')) return
   const cell = tableCellAt(target, renderedTableRoot())
   if (isSplit.value && !cell) return
 
@@ -1678,10 +1787,6 @@ function snippetFor(id: string): Snippet | null {
     htmlBlock: { text: '<div>\n\n</div>', selectFrom: 5, selectTo: 5, block: true },
     video: mediaSnippet('video', 'media/video.mp4'),
     audio: mediaSnippet('audio', 'media/audio.mp3'),
-    frontmatter: {
-      text: '---\ntitle: 文档标题\ntags: []\n---\n\n',
-      block: false
-    },
     datetime: { text: todayText(), block: false },
     date: { text: dateText(), block: false },
     weekday: { text: weekdayText(), block: false }
@@ -1740,19 +1845,17 @@ function insertSourceLinePrefix(prefix: string): void {
 
 /** 所见即所得模式：把片段粘贴到当前光标处。 */
 async function insertSnippetInEditor(snippet: Snippet): Promise<void> {
-  if (!muya) return
-  if (!snippet.block) {
-    await window.inkdown.writeClipboardText(snippet.text)
-    focus()
-    await muya.pasteAsPlainText()
-    return
-  }
+  if (!muya || isReading.value) return
+  focus()
+  if (snippet.block) muya.insertParagraph('after')
+  // Feed Markdown directly to Muya without replacing the user's clipboard.
+  await pastePlainText(muya.editor.clipboard, snippet.text)
+}
 
-  // 块级结构先建空段落再粘贴，避免把整段 Markdown 混进当前段落。
-  muya.insertParagraph('after')
-  muya.focus()
-  await window.inkdown.writeClipboardText(snippet.text)
-  await muya.pasteAsPlainText()
+function disableOrb(): void {
+  settings.orbEnabled = false
+  persistSettings()
+  state.notice = { text: t('orb.disabled') }
 }
 
 /** 选择图片后复制到文档 assets 并插入相对路径。 */
@@ -1760,10 +1863,10 @@ async function insertImageSnippet(): Promise<void> {
   const tab = activeTab.value
   if (!tab) return
   const src = await window.inkdown.openImageDialog()
-  if (!src || activeTab.value?.id !== tab.id) return
+  if (!src || isReading.value || activeTab.value?.id !== tab.id) return
   const docPath = tab.filePath
   const finalSrc = await window.inkdown.copyImage(docPath, src)
-  if (activeTab.value?.id !== tab.id) return
+  if (isReading.value || activeTab.value?.id !== tab.id) return
 
   if (isSource.value || isSplit.value) {
     const alt = baseName(src).replace(/\.[^.]+$/, '').replace(/[\[\]\\]/g, '\\$&')
@@ -1776,9 +1879,10 @@ async function insertImageSnippet(): Promise<void> {
 
 /**
  * 悬浮球插入：源码/分栏直接写 Markdown，所见即所得继续走内核命令。
- * 这样分栏里插入的表格、代码块和提示块会出现在右侧源码，而不是隐藏的编辑器。
+ * 这样分栏里插入的表格、代码块和提示块会出现在左侧源码，而不是隐藏的编辑器。
  */
 async function onOrbInsert(id: string): Promise<void> {
+  if (isReading.value || !activeTab.value) return
   if (id === 'image') {
     await insertImageSnippet()
     return
@@ -1814,6 +1918,7 @@ async function onOrbInsert(id: string): Promise<void> {
 
   // 所见即所得：段落/格式命令优先，内核能正确处理块类型与撤销栈。
   const commandMap: Record<string, string> = {
+    frontmatter: 'paragraph:frontMatter',
     h1: 'paragraph:h1',
     h2: 'paragraph:h2',
     h3: 'paragraph:h3',
@@ -1839,15 +1944,19 @@ async function onOrbInsert(id: string): Promise<void> {
   }
   const command = commandMap[id]
   if (command) {
+    if (id === 'frontmatter' && muya?.editor.scrollPage?.firstChild?.blockName === 'frontmatter') {
+      state.notice = { text: t('orb.frontmatterExists') }
+      return
+    }
     // 点击悬浮球会把焦点移到按钮上，执行段落命令前要把内核焦点还回去。
-    muya?.focus()
+    focus()
     await executeCommand(command)
     return
   }
 
   const tableMatch = id.match(/^table-(\d+)x(\d+)$/)
   if (tableMatch) {
-    muya?.focus()
+    focus()
     muya?.createTable({ rows: Number(tableMatch[1]), columns: Number(tableMatch[2]) })
     return
   }
@@ -1868,7 +1977,12 @@ async function runSourceCommand(id: string): Promise<void> {
       // Do not record undo itself as a new edit, which would discard redo.
       ta.value = result.text
       state.sourceContent = result.text
-      nextTick(() => { ta.focus(); ta.setSelectionRange(result.start, result.end); onSourceCaretMove() })
+      nextTick(() => {
+        if (sourceHistory() !== history || (!isSource.value && !isSplit.value)) return
+        ta.focus()
+        ta.setSelectionRange(result.start, result.end)
+        onSourceCaretMove()
+      })
     }
     return
   }
@@ -1972,6 +2086,14 @@ function registerEditorCommands(): void {
 
 async function insertImage(): Promise<void> {
   await insertImageSnippet()
+}
+
+// Intercept Ctrl+Tab before Muya or the source textarea can indent text.
+function onEditorTab(event: KeyboardEvent): void {
+  if (!event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return
+  event.stopPropagation()
+  event.preventDefault()
+  dispatchReadingShortcut(event)
 }
 
 function onSourceKeydown(e: KeyboardEvent): void {
@@ -2143,10 +2265,12 @@ function onFind(e: Event): void {
  * 避免每次跳转都抖动。
  */
 function scrollToActiveMatch(): void {
+  const owner = currentSession
   requestAnimationFrame(() => {
+    if (!owner || owner !== currentSession || isSource.value || isSplit.value) return
     const scroller = getScroller()
     if (!scroller) return
-    const el = document.querySelector<HTMLElement>('.muya-container span.mu-highlight')
+    const el = owner.instance.domNode.querySelector<HTMLElement>('span.mu-highlight')
     if (!el) return
     const r = el.getBoundingClientRect()
     const sr = scroller.getBoundingClientRect()
@@ -2195,9 +2319,9 @@ function restoreSearchIfNeeded(): void {
     return
   }
   const { findKeyword, findOptions } = state
+  const m = muya
   requestAnimationFrame(() => {
-    const m = muya
-    if (!m || isSource.value || isSplit.value) return
+    if (m !== muya || isSource.value || isSplit.value || !state.findVisible || state.findKeyword !== findKeyword) return
     try {
       searchResult = m.search(findKeyword, { ...findOptions, selectHighlight: false })
       reportMatches()
@@ -2311,15 +2435,49 @@ function reloadFromTab(): void {
   scheduleColumnLayout()
 }
 
-function onSettingsChanged(): void {
-  settingsGeneration++
-  if (muya && !isSource.value && !isSplit.value) {
-    setDocPathForImages(activeTab.value?.filePath ?? null)
+// Muya decides whether to reparse by the *presence* of syntax keys.
+// Always diff against the specific tab, including tabs that missed several saves.
+const liveOptions = new Set([
+  'fontSize', 'lineHeight', 'codeFontSize', 'wrapCodeBlocks', 'spellcheckEnabled',
+  'spellcheckHideMarks', 'hideQuickInsertHint', 'hideLinkPopup', 'autoPairBracket',
+  'autoPairMarkdownSyntax', 'autoPairQuote'
+])
+
+function applySessionSettings(session: EditorSession): void {
+  const options = buildMuyaOptions()
+  const { instance } = session
+  const changed = (Object.keys(options) as Array<keyof typeof options>)
+    .filter(key => Object.hasOwn(settings, key) && instance.options[key] !== options[key])
+  if (changed.length) {
+    const delta = Object.fromEntries(changed.map(key => [key, options[key]]))
+    const render = changed.some(key => !liveOptions.has(key))
     suppress = true
-    muya.setOptions(buildMuyaOptions(), true)
-    sessionSettings.set(muya, settingsGeneration)
-    if (currentSession) currentSession.markdown = muya.getMarkdown()
-    suppress = false
+    try {
+      if (render) session.outline = undefined
+      instance.setOptions(delta, render)
+      if (render) {
+        session.markdown = instance.getMarkdown()
+        if (isReading.value) session.reading?.syncReadOnly(true)
+      }
+    } finally {
+      suppress = false
+    }
+    session.reading?.invalidate()
+  }
+  sessionSettings.set(instance, settingsGeneration)
+}
+
+function onSettingsChanged(event: Event): void {
+  const changed = (event as CustomEvent<string[]>).detail
+  if (Array.isArray(changed)) {
+    const options = buildMuyaOptions()
+    if (!changed.some(key => Object.hasOwn(options, key))) return
+  }
+  settingsGeneration++
+  if (currentSession && !isSource.value && !isSplit.value) {
+    setDocPathForImages(activeTab.value?.filePath ?? null)
+    applySessionSettings(currentSession)
+    if (!currentSession.outline) refreshOutline()
     scheduleColumnLayout()
   }
   if (isSplit.value) nextTick(refreshPreview)
@@ -2353,7 +2511,11 @@ const dragging = ref(false)
 const MD_RE = /\.(md|markdown|mdown|mkd|mkdn|mdx|txt)$/i
 
 function onDragOver(e: DragEvent): void {
-  if (isReading.value) { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = 'none'; return }
+  if (isReading.value || e.dataTransfer?.types.includes('application/x-inkdown-tab')) {
+    e.preventDefault()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'none'
+    return
+  }
   // 必须 preventDefault 才允许投放
   e.preventDefault()
   dragging.value = true
@@ -2635,6 +2797,7 @@ onMounted(() => {
   }
   window.addEventListener('inkdown:find', onFind)
   window.addEventListener('inkdown:find-close', onFindClose)
+  document.addEventListener('selectionchange', scheduleSelectionCount)
   window.addEventListener('inkdown:settings-changed', onSettingsChanged)
   window.addEventListener('inkdown:insert-text', onInsertText as EventListener)
   window.addEventListener('inkdown:goto-line', onGotoLine as EventListener)
@@ -2675,6 +2838,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('contextmenu', onEditorContextMenu, true)
   window.removeEventListener('inkdown:find', onFind)
   window.removeEventListener('inkdown:find-close', onFindClose)
+  cancelAnimationFrame(selectionFrame)
+  document.removeEventListener('selectionchange', scheduleSelectionCount)
   window.removeEventListener('inkdown:settings-changed', onSettingsChanged)
   window.removeEventListener('inkdown:insert-text', onInsertText as EventListener)
   window.removeEventListener('inkdown:goto-line', onGotoLine as EventListener)
@@ -2705,6 +2870,7 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
   <div
     ref="hostRef" id="document-panel" role="tabpanel" :aria-labelledby="activeTab ? 'tab-button-' + activeTab.id : undefined"
     class="editor-host"
+    @keydown.tab.capture="onEditorTab"
     :class="{ 'is-split': isSplit, 'is-paged': columnsActive }"
     :style="{
       '--editor-zoom': state.zoom,
@@ -2772,6 +2938,9 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
           @keydown="onSourceKeydown"
           @click="onSourceCaretMove"
           @keyup="onSourceCaretMove"
+          @select="scheduleSelectionCount"
+          @focus="scheduleSelectionCount"
+          @blur="scheduleSelectionCount"
           @input="onSourceInput"
         />
       </div>
@@ -2796,7 +2965,7 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
       <div ref="previewRef" class="split-preview-body markdown-body" @click="onPreviewClick" />
     </div>
     <!-- 悬浮球：源码预览与源码模式出现；拖动期间不展开 -->
-    <BlockOrb v-if="(isSplit || isSource) && activeTab" @insert="onOrbInsert" />
+    <BlockOrb v-if="settings.orbEnabled && activeTab && !isReading" @insert="onOrbInsert" @disable="disableOrb" />
     <div v-if="!activeTab" class="empty-state">
       <p class="empty-title">{{ t('app.name') }}</p>
       <p class="empty-hint">{{ t('editor.emptyHint') }}</p>
@@ -2843,6 +3012,23 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
 .editor-host.is-split {
   display: flex;
   flex-direction: row;
+}
+/* Keep a stable width across short and long documents. Hidden siblings
+   have no scroll extent, paint, hit targets or keyboard focus. */
+.editor-scroll:not(.is-columns) { scrollbar-gutter: stable; }
+.editor-scroll :deep(.editor-session) { display: flow-root; }
+.editor-scroll:not(.is-columns) :deep(.editor-session) { contain: layout paint; }
+/* Keep both pages at their final size while parked. Collapsing their
+   height on every switch would force Chromium to repaginate all columns. */
+.editor-scroll.is-columns :deep(.editor-session) {
+  position: absolute;
+  inset: var(--spread-inset);
+}
+.editor-scroll:not(.is-columns) :deep(.editor-session[aria-hidden="true"]) { height: 0; }
+.editor-scroll :deep(.editor-session[aria-hidden="true"]) {
+  clip-path: inset(100%);
+  overflow: clip;
+  content-visibility: hidden;
 }
 .editor-scroll,
 .source-scroll {
@@ -3233,7 +3419,7 @@ defineExpose({ focus, reloadFromTab, getMarkdown: () => isReading.value ? active
 .editor-host.is-paged { background: color-mix(in srgb, var(--ty-bg) 94%, var(--ty-text)); }
 .columns-sheets { position: absolute; inset: 18px 28px 34px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; pointer-events: none; }
 .columns-sheet { min-width: 0; border: 1px solid var(--ty-border); border-radius: 3px; background: var(--ty-bg); box-shadow: 0 2px 5px rgb(0 0 0 / 5%); }
-.editor-scroll.is-columns { position: relative; z-index: 1; padding: 30px 44px 46px; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory; scroll-padding-left: 44px; scrollbar-width: none; }
+.editor-scroll.is-columns { --spread-inset: 30px 44px 46px; position: relative; z-index: 1; padding: var(--spread-inset); overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory; scroll-padding-left: 44px; scrollbar-width: none; }
 .editor-scroll.is-columns::-webkit-scrollbar { height: 0; }
 .columns-snap { position: absolute; top: 0; width: 1px; height: 1px; scroll-snap-align: start; pointer-events: none; }
 .columns-end { position: absolute; top: 0; width: 1px; height: 1px; pointer-events: none; }

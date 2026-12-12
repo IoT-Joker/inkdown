@@ -32,6 +32,7 @@ interface MenuGroup {
   items: MenuItem[]
 }
 
+const paletteItem = { labelKey: 'palette.title', command: 'app:commandPalette' }
 const menus = computed<MenuGroup[]>(() => [
   {
     labelKey: 'menu.file',
@@ -121,7 +122,7 @@ const menus = computed<MenuGroup[]>(() => [
   {
     labelKey: 'menu.view',
     items: [
-      { labelKey: 'palette.title', command: 'app:commandPalette' },
+      paletteItem,
       { labelKey: '', separator: true },
       { labelKey: 'menu.view.toggleSidebar', command: 'view:toggleSidebar' },
       { labelKey: 'menu.view.toggleOutline', command: 'view:toggleOutline' },
@@ -407,7 +408,8 @@ defineExpose({ close })
 </script>
 
 <template>
-  <div ref="menuRef" class="menu-bar" role="menubar" :aria-label="t('app.name')" @focusout="onFocusOut">
+  <div class="menu-bar">
+    <div ref="menuRef" class="menu-items" role="menubar" :aria-label="t('app.name')" @focusout="onFocusOut">
     <div
       v-for="(group, index) in menus"
       :key="group.labelKey"
@@ -512,8 +514,17 @@ defineExpose({ close })
         </template>
       </div>
     </div>
-    <div class="menu-spacer" />
-    <span class="menu-app-name">{{ t('app.name') }}</span>
+    </div>
+    <button type="button" class="menu-search" :aria-label="t('palette.title')"
+      :title="t('palette.title') + ' · ' + accelerator(paletteItem)"
+      @mousedown.prevent @click="executeCommand(paletteItem.command)">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+        stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <circle cx="6.6" cy="6.6" r="4.6" /><path d="m10 10 4 4" />
+      </svg>
+      <span>{{ t('palette.title') }}</span>
+      <kbd>{{ accelerator(paletteItem) }}</kbd>
+    </button>
   </div>
 </template>
 
@@ -535,7 +546,10 @@ defineExpose({ close })
 }
 .menu-label {
   border: 0;
-  padding: 0 10px;
+  margin: 3px 1px;
+  border-radius: 5px;
+  padding: 0 9px;
+  font-family: inherit;
   background: transparent;
   color: var(--ty-text);
   font-size: 12px;
@@ -623,9 +637,7 @@ defineExpose({ close })
   margin: 4px 6px;
   background: var(--ty-border);
 }
-.menu-spacer {
-  flex: 1;
-}
+.menu-items { display: flex; }
 .menu-update-row {
   display: flex;
   align-items: stretch;
@@ -724,12 +736,30 @@ defineExpose({ close })
 @keyframes update-spin {
   to { transform: rotate(360deg); }
 }
-.menu-app-name {
+.menu-search {
+  align-self: center;
   display: flex;
   align-items: center;
-  padding: 0 12px;
-  color: var(--ty-muted);
-  font-size: 11px;
-  letter-spacing: 0.5px;
+  gap: 7px;
+  margin: 0 8px 0 auto;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--ty-border);
+  border-radius: 6px;
+  background: var(--ty-bg);
+  color: var(--ty-text);
+  cursor: pointer;
+  white-space: nowrap;
+  font-family: inherit;
+  font-size: 12px;
 }
+.menu-search kbd {
+  color: color-mix(in srgb, var(--ty-muted) 72%, var(--ty-text));
+  font: inherit;
+  font-size: 11px;
+  margin-inline-start: 8px;
+}
+.menu-search:hover { border-color: var(--ty-accent); color: var(--ty-accent); }
+@media (max-width: 660px) { .menu-search kbd { display: none; } }
+@media (max-width: 530px) { .menu-search span { display: none; } }
 </style>

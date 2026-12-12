@@ -19,6 +19,10 @@ async function fixture(t, fileOperations = fs.promises) {
   const file = path.join(dir, '文档.md')
   const events = new EventEmitter()
   const received = []
+  const sender = Object.assign(new EventEmitter(), { send(...args) {
+    received.push(args)
+    events.emit(...args)
+  } })
   const handlers = new Map()
   const watchTargets = []
   const deps = {
@@ -27,10 +31,9 @@ async function fixture(t, fileOperations = fs.promises) {
       return fs.watch(target, ...args)
     } },
     electron: { ipcMain: { handle: (name, handler) => handlers.set(name, handler) } },
-    './window': { getMainWindow: () => ({ webContents: { send: (...args) => {
-      received.push(args)
-      events.emit(...args)
-    } } }) },
+    './window': { getMainWindow: () => ({ webContents: sender }) },
+    './locale': { getLocale: () => 'en' },
+    '../shared/i18n': { translate: (_locale, key) => key },
     './recoveryIpc': { registerRecoveryIpc() {} },
     './exportPreviewIpc': { registerExportPreviewIpc() {} }
   }
@@ -42,7 +45,7 @@ async function fixture(t, fileOperations = fs.promises) {
     main.closeAllWatchers()
     await fs.promises.rm(dir, { recursive: true, force: true })
   })
-  const invoke = (name, ...args) => handlers.get(name)(null, file, ...args)
+  const invoke = (name, ...args) => handlers.get(name)({ sender }, file, ...args)
   await fs.promises.writeFile(file, 'initial')
   assert.equal(await invoke('fs:watch'), true)
 
@@ -60,7 +63,7 @@ async function fixture(t, fileOperations = fs.promises) {
       controller.abort()
     }
   }
-  return { dir, file, invoke, expectChange, received, watchTargets }
+  return { dir, file, invoke, expectChange, received, watchTargets, handlers }
 }
 
 test('two app saves and changes to siblings stay silent', async t => {
@@ -109,4 +112,29 @@ test('external atomic replacement and a later in-place edit both reach IPC', asy
   await fs.promises.writeFile(file, 'after close')
   await delay(150)
   assert.deepEqual(received, [])
+})
+
+test('closing a second editor leaves the first watcher subscribed and only skips the writer', async t => {
+  const { file, invoke, expectChange, received, handlers } = await fixture(t)
+  const other = Object.assign(new EventEmitter(), { send: (...args) => other.emit(...args) })
+  await handlers.get('fs:watch')({ sender: other }, file)
+  const changed = once(other, 'fs:fileChanged', { signal: AbortSignal.timeout(2500) })
+  await invoke('fs:writeFile', 'from first window')
+  assert.equal((await changed)[0], file)
+  assert.deepEqual(received, [])
+  other.emit('destroyed')
+  await expectChange(() => fs.promises.writeFile(file, 'external'))
+})
+
+test('concurrent saves from two windows cannot both replace the same version', async t => {
+  const { file, invoke, handlers } = await fixture(t)
+  const writes = await Promise.allSettled([
+    invoke('fs:writeFile', 'one', 'initial'),
+    handlers.get('fs:writeFile')({ sender: new EventEmitter() }, file, 'two', 'initial')
+  ])
+  assert.equal(writes.filter(r => r.status === 'fulfilled').length, 1)
+  assert.match(writes.find(r => r.status === 'rejected').reason.message, /saveConflict/)
+  const saved = await fs.promises.readFile(file, 'utf8')
+  assert.equal(saved, writes[0].status === 'fulfilled' ? 'one' : 'two')
+  await invoke('fs:writeFile', 'next', saved)
 })

@@ -23,7 +23,7 @@ module.exports = async function checkReadingCodeCopy({ win, run, check, readClip
   const file = path.join(process.env.INKDOWN_READING_OUTPUT, 'reading-code-copy.md')
   fs.writeFileSync(file, markdown)
   await evaluate(file => window.__inkdownApp.openPath(file), file)
-  const ready = await until(() => run(() => document.querySelectorAll('.reading-scroll .mu-code-copy[role="button"]').length === 2))
+  const ready = await until(() => run(() => window.__inkdownMuya.domNode.querySelectorAll('.mu-code-copy[role="button"]').length === 2))
   check('reading promotes exactly the two code blocks, including after a file switch', ready)
   if (!ready) return
   const snapshot = () => run(() => {

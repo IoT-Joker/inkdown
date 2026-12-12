@@ -1,10 +1,20 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { ClipboardCell, TableCopyScope } from '../shared/tableClipboard'
+import type { MarkdownShellNewStatus } from '../shared/shellIntegration'
 import type { RecoveryChange, RecoveryList } from '../shared/recoveryTypes'
 import type { ExportFileOptions, ExportOptions, ExportPreviewLayout, ExportPreviewPage } from '../shared/exportOptions'
 
 /** 暴露给渲染进程的桥接 API。渲染层只通过它访问文件系统与原生能力。 */
 const api = {
+  detached: process.argv.includes('--inkdown-detached'),
+  prepareTab: (snapshot: unknown, drag: boolean): Promise<number> =>
+    ipcRenderer.invoke('window:prepareTab', snapshot, drag),
+  takeTab: (): Promise<unknown> => ipcRenderer.invoke('window:takeTab'),
+  tabReady: (): Promise<boolean> => ipcRenderer.invoke('window:tabReady'),
+  finishTab: (id: number, commit: boolean): Promise<boolean> => ipcRenderer.invoke('window:finishTab', id, commit),
+  isWindows: process.platform === 'win32',
+  markdownShellNew: (enable?: boolean): Promise<MarkdownShellNewStatus> =>
+    ipcRenderer.invoke('app:markdownShellNew', enable),
   readRecovery: (legacy: string | null): Promise<RecoveryList> => ipcRenderer.invoke('recovery:list', legacy),
   writeRecovery: (changes: RecoveryChange[]): Promise<string[]> => ipcRenderer.invoke('recovery:write', changes),
   finishRecovery: (changes: RecoveryChange[]): string[] | null => ipcRenderer.sendSync('recovery:finish', changes),

@@ -91,7 +91,9 @@ async function selectRendered(readOnly: boolean): Promise<void> {
       <button class="status-btn" :title="t('status.switchTheme', { theme: themeLabel })" @click="executeCommand('view:toggleTheme')">
         {{ themeLabel }}
       </button>
-      <span class="status-item">{{ t('status.words', { n: state.wordCount }) }}</span>
+      <span class="status-item word-count">
+        <strong v-if="state.selectionWordCount !== null">{{ t('status.selected', { n: state.selectionWordCount }) }} / </strong>{{ t('status.words', { n: state.wordCount }) }}
+      </span>
       <span class="status-item">{{ cursorLabel }}</span>
       <span class="status-item zoom">{{ Math.round(state.zoom * 100) }}%</span>
       </div>
@@ -130,6 +132,7 @@ async function selectRendered(readOnly: boolean): Promise<void> {
   font-variant-numeric: tabular-nums;
 }
 .status-item, .status-btn { white-space: nowrap; }
+.word-count strong { color: var(--ty-accent); font-weight: 600; }
 .status-item.path { overflow: hidden; text-overflow: ellipsis; }
 .save-state { color: var(--ty-text); }
 .save-state.pending::before {

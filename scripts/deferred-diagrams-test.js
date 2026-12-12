@@ -28,3 +28,24 @@ test('cached disconnected editors do not render until reactivated',async()=>{con
 test('disposing an editor cancels queued idle work',async()=>{const h=setup(),target=h.add(true);let calls=0;const p=h.scheduler.schedule(target,async()=>{calls++});await tick();h.scheduler.dispose();await p;await h.flush();await h.scheduler.schedule(target,async()=>{calls++});assert.equal(calls,0);assert.equal(h.idle.size,0)})
 test('one failed chart does not starve later visible charts',async()=>{const h=setup(),a=h.add(true),b=h.add(true);let calls=0;const first=h.scheduler.schedule(a,async()=>{throw Error('invalid chart')});const rejected=assert.rejects(first,/invalid chart/);const second=h.scheduler.schedule(b,async()=>{calls++});await tick();await h.flush();await rejected;await h.flush();await second;assert.equal(calls,1);h.scheduler.dispose()})
 test('platforms without IntersectionObserver retain immediate rendering',async()=>{const h=setup(true),target=h.add();let calls=0;await h.scheduler.schedule(target,async()=>{calls++});assert.equal(calls,1);h.scheduler.dispose()})
+
+test('switching away before idle pauses work until the tab is visible again', async () => {
+  const h = setup()
+  const target = h.add(true)
+  let renders = 0
+  const job = h.scheduler.schedule(target, async () => { renders++ })
+  await tick()
+  h.scheduler.setActive(false)
+  await h.flush()
+  assert.equal(renders, 0)
+  target.visible = false
+  h.scheduler.setActive(true)
+  await tick()
+  await h.flush()
+  assert.equal(renders, 0)
+  h.show(target)
+  await h.flush()
+  await job
+  assert.equal(renders, 1)
+  h.scheduler.dispose()
+})

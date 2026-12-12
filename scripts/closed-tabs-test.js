@@ -149,3 +149,33 @@ test('native File menu displays the effective shortcut and sends just one render
   item().click()
   assert.deepEqual(sent, [['menu:command', 'file:reopenClosed']])
 })
+
+test('tab shortcuts follow the visible order, wrap and never edit documents', async () => {
+  const a = named('a.md'), b = named('b.md'), c = named('c.md')
+  moveTab(c.id, b.id, true)
+  state.activeId = b.id
+  const ids = state.tabs.map(tab => tab.id)
+  assert.deepEqual(ids, [a.id, c.id, b.id])
+  assert.equal(commands.shortcutFor('file:nextTab'), 'Ctrl+Tab')
+  assert.equal(commands.shortcutFor('file:previousTab'), 'Ctrl+Shift+Tab')
+  for (const mode of ['wysiwyg', 'source', 'split']) {
+    state.viewMode = mode
+    await commands.executeCommand('file:nextTab')
+    assert.equal(state.activeId, a.id)
+    await commands.executeCommand('file:previousTab')
+    assert.equal(state.activeId, b.id)
+    assert.deepEqual(state.tabs.map(tab => tab.id), ids)
+    assert.ok(state.tabs.every(tab => tab.content === tab.savedContent))
+  }
+})
+
+test('a saved custom Ctrl+Tab takes priority over the new tab shortcut', () => {
+  commands.shortcutOverrides['edit:find'] = 'Ctrl+Tab'
+  try {
+    assert.equal(commands.shortcutFor('file:nextTab'), '')
+    assert.equal(commands.shortcutFor('edit:find'), 'Ctrl+Tab')
+    assert.equal(commands.shortcutFor('file:previousTab'), 'Ctrl+Shift+Tab')
+  } finally {
+    delete commands.shortcutOverrides['edit:find']
+  }
+})

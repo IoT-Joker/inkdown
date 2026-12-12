@@ -2564,6 +2564,11 @@ export async function runSelfCheck(win: BrowserWindow): Promise<boolean> {
       // （表现为 dragMoved=false，位置前后一样）。
       localStorage.removeItem('inkdown-orb-position')
 
+      // 工具圆盘从 1.6.0 起改为可选功能，默认关闭（设置 → 外观 → 显示工具圆盘）。
+      // 测试要显式打开，否则 .orb 根本不会渲染。
+      app.settings().orbEnabled = true
+      await wait(300)
+
       // 悬浮球在分栏和源码模式出现；先切到分栏验证完整交互
       for (let i = 0; i < 4 && app.viewMode() !== 'split'; i++) {
         await c.execute('view:toggleSource')

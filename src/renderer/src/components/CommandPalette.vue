@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { state } from '../store'
+import { readingCommandAllowed } from '../editor/reading'
 import {
   commandLabelKey,
+  displayShortcutFor,
   executeCommand,
   listCommandIds
 } from '../composables/useCommands'
@@ -19,13 +21,14 @@ import { useI18n } from '../composables/useI18n'
 const { t } = useI18n()
 const query = ref('')
 const activeIndex = ref(0)
-const inputRef = ref<HTMLInputElement | null>(null)
+const dialog = ref<HTMLDialogElement>()
 const listRef = ref<HTMLElement | null>(null)
 
 interface PaletteItem {
   id: string
   label: string
-  /** 搜索用的额外关键字（中文名 + 英文名 + id） */
+  shortcut: string
+  /** 搜索范围包括命令名称、内部标识和当前快捷键。 */
   haystack: string
 }
 
@@ -37,22 +40,31 @@ function displayName(id: string): string {
   return id
 }
 
-/** 全部命令（去掉内部测试用命令）。 */
 /**
  * 内部辅助命令，不应出现在用户可见的命令面板里。
  * 它们不面向用户，只是菜单/快捷键实现中复用的中间步骤。
  */
-const INTERNAL_COMMANDS = new Set(['view:focusEditor'])
+const INTERNAL_COMMANDS = new Set(['view:focusEditor', 'app:commandPalette', 'app:quit', 'file:openRecent'])
+const common = ['file:open', 'edit:find', 'view:toggleOutline', 'view:toggleColumns', 'file:reopenClosed',
+  'file:save', 'file:exportPdf', 'app:preferences', 'help:shortcuts']
+function priority(id: string): number {
+  const index = common.indexOf(id)
+  return index < 0 ? common.length : index
+}
 
 const allItems = computed<PaletteItem[]>(() =>
   listCommandIds()
     .filter((id) => !id.startsWith('test:') && !INTERNAL_COMMANDS.has(id))
+    .filter(id => state.viewMode !== 'wysiwyg' || !state.readingMode || readingCommandAllowed(id))
+    .sort((a, b) => priority(a) - priority(b))
     .map((id) => {
       const label = displayName(id)
+      const shortcut = displayShortcutFor(id)
       return {
         id,
         label,
-        haystack: `${id} ${label} ${id.replace(':', ' ')}`.toLowerCase()
+        shortcut,
+        haystack: `${id} ${shortcut} ${label} ${id.replace(':', ' ')}`.toLowerCase()
       }
     })
 )
@@ -62,22 +74,20 @@ const filtered = computed<PaletteItem[]>(() => {
   const q = query.value.trim().toLowerCase()
   if (!q) return allItems.value
   const terms = q.split(/\s+/).filter(Boolean)
-  return allItems.value.filter((it) => terms.every((term) => it.haystack.includes(term)))
+  return allItems.value.filter(it => terms.every(term => it.haystack.includes(term)))
+    .sort((a, b) => Number(b.label.toLowerCase().startsWith(q)) - Number(a.label.toLowerCase().startsWith(q)))
 })
 
 watch(filtered, () => {
   activeIndex.value = 0
+  if (listRef.value) listRef.value.scrollTop = 0
 })
 
-let previousFocus: HTMLElement | null = null
-onMounted(() => {
-  previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
-  inputRef.value?.focus()
-})
+onMounted(() => dialog.value?.showModal())
 
 function close(): void {
+  dialog.value?.close()
   state.paletteVisible = false
-  if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true })
 }
 
 async function run(item: PaletteItem | undefined): Promise<void> {
@@ -95,7 +105,7 @@ function onKeydown(e: KeyboardEvent): void {
   }
   if (e.key === 'ArrowDown') {
     e.preventDefault()
-    activeIndex.value = Math.min(activeIndex.value + 1, filtered.value.length - 1)
+    activeIndex.value = Math.max(0, Math.min(activeIndex.value + 1, filtered.value.length - 1))
     scrollActiveIntoView()
     return
   }
@@ -120,52 +130,56 @@ function scrollActiveIntoView(): void {
 </script>
 
 <template>
-  <div v-if="state.paletteVisible" class="palette-mask" @click.self="close">
-    <div class="palette" role="dialog" aria-modal="true" :aria-label="t('palette.title')">
+  <dialog ref="dialog" class="palette-mask" :aria-label="t('palette.title')"
+    @click.self="close" @keydown.stop @cancel.prevent="close">
+    <div class="palette">
       <div class="palette-input-row">
         <span class="palette-icon" aria-hidden="true">›</span>
         <input
-          ref="inputRef"
+          autofocus role="combobox" aria-expanded="true" aria-controls="palette-options"
+          :aria-label="t('palette.title')" aria-autocomplete="list"
+          :aria-activedescendant="filtered.length ? 'command-' + activeIndex : undefined"
           v-model="query"
           class="palette-input"
           :placeholder="t('palette.placeholder')"
           @keydown="onKeydown"
         />
       </div>
-      <div ref="listRef" class="palette-list">
+      <div id="palette-options" ref="listRef" class="palette-list" role="listbox" :aria-label="t('palette.title')">
         <p v-if="!filtered.length" class="palette-empty">{{ t('palette.empty') }}</p>
         <button
           v-for="(item, i) in filtered"
           :key="item.id"
-          class="palette-item"
+          :id="'command-' + i" class="palette-item" role="option"
+          :aria-selected="i === activeIndex" tabindex="-1" @mousedown.prevent
           :class="{ active: i === activeIndex }"
-          @mouseenter="activeIndex = i"
+          @mousemove="activeIndex = i"
           @click="run(item)"
         >
           <span class="palette-label">{{ item.label }}</span>
-          <span class="palette-id">{{ item.id }}</span>
+          <kbd v-if="item.shortcut" class="palette-key">{{ item.shortcut }}</kbd>
         </button>
       </div>
       <div class="palette-hint">{{ t('palette.hint') }}</div>
     </div>
-  </div>
+  </dialog>
 </template>
 
 <style scoped>
 .palette-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 130;
-  display: flex;
-  justify-content: center;
-  padding-top: 12vh;
-  background: rgba(0, 0, 0, 0.35);
+  margin: 12vh auto auto;
+  padding: 0;
+  width: min(560px, 92vw);
+  border: 0;
+  background: transparent;
+  color: var(--ty-text);
+  overflow: visible;
 }
+.palette-mask::backdrop { background: rgb(12 19 30 / 32%); }
 .palette {
   display: flex;
   flex-direction: column;
-  width: min(560px, 92vw);
-  max-height: 60vh;
+  max-height: min(60vh, 396px);
   border: 1px solid var(--ty-border);
   border-radius: 10px;
   background: var(--ty-bg);
@@ -193,6 +207,7 @@ function scrollActiveIntoView(): void {
   background: transparent;
   color: var(--ty-text);
   font-size: 14px;
+  font-family: inherit;
 }
 .palette-list {
   flex: 1;
@@ -207,6 +222,8 @@ function scrollActiveIntoView(): void {
   font-size: 13px;
 }
 .palette-item {
+  font-family: inherit;
+  min-height: 34px;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -230,10 +247,15 @@ function scrollActiveIntoView(): void {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.palette-id {
+.palette-key {
   flex: none;
-  color: var(--ty-muted);
-  font-size: 11px;
+  padding: 2px 6px;
+  border: 1px solid var(--ty-border);
+  border-radius: 4px;
+  background: var(--ty-sidebar-bg);
+  color: color-mix(in srgb, var(--ty-muted) 62%, var(--ty-text));
+  font: inherit;
+  font-size: 12px;
 }
 .palette-hint {
   flex: none;

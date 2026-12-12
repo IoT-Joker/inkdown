@@ -120,6 +120,7 @@ export const state = reactive({
   theme: 'light' as 'light' | 'dark' | 'github' | 'newsprint' | 'night',
   zoom: 1,
   wordCount: 0,
+  selectionWordCount: null as number | null,
   charCount: 0,
   findVisible: false,
   findMode: 'find' as 'find' | 'replace',
@@ -189,6 +190,11 @@ export interface ClosedTabView {
   selection?: { start: number; end: number; direction: 'forward' | 'backward' | 'none' }
 }
 
+export interface TabTransfer {
+  document: Pick<Tab, 'filePath' | 'title' | 'content' | 'savedContent' | 'mtimeMs' | 'readingMode'>
+  view: ClosedTabView
+}
+
 // EditorHost owns the live viewport. Closed entries keep only paths and coordinates.
 export const closedTabEditor: {
   capture?(tab: Tab): ClosedTabView | undefined
@@ -196,11 +202,11 @@ export const closedTabEditor: {
 } = {}
 export const closedTabs: { path: string; index: number; reading: boolean; view: ClosedTabView }[] = []
 
-export function closeTab(id: string): void {
+export function closeTab(id: string, moved = false): void {
   const index = state.tabs.findIndex((t) => t.id === id)
   if (index === -1) return
   const tab = state.tabs[index]
-  if (tab.filePath) {
+  if (!moved && tab.filePath) {
     const key = pathKey(tab.filePath)
     const previous = closedTabs.findIndex(entry => pathKey(entry.path) === key)
     if (previous !== -1) closedTabs.splice(previous, 1)
@@ -265,6 +271,7 @@ export const settings = reactive({
    * 只影响「打开文件」，新建的空文档仍保持编辑态（否则没法直接写）。
    */
   openInReadingMode: true,
+  orbEnabled: false,
   orbMenuOpacity: 0.96,
   orbFontSize: 12,
   orbAnimations: true,
@@ -310,7 +317,7 @@ export const settings = reactive({
   sequenceTheme: 'hand' as 'hand' | 'simple'
 })
 
-const STORAGE_KEY = 'inkdown-settings'
+export const STORAGE_KEY = 'inkdown-settings'
 
 export function loadSettings(): void {
   try {

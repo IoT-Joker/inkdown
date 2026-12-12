@@ -31,50 +31,53 @@ function trimLayouts(doc: PreviewSession): void {
 }
 
 /** Only a main-process print result can become a selectable, savable layout. */
-export function registerExportPreviewIpc(getWindow: () => BrowserWindow | null): void {
-  let session: PreviewSession | undefined
+export function registerExportPreviewIpc(getWindow: (sender: WebContents) => BrowserWindow | null): void {
+  const sessions = new Map<WebContents, PreviewSession>()
+  let rasterizing: Promise<void> | undefined
   let printing: Promise<void> = Promise.resolve()
 
   function editor(event: IpcMainInvokeEvent): WebContents {
     const sender = event.sender
-    if (sender !== getWindow()?.webContents || sender.isDestroyed() || event.senderFrame !== sender.mainFrame) {
+    if (sender !== getWindow(sender)?.webContents || sender.isDestroyed() || event.senderFrame !== sender.mainFrame) {
       throw new Error('PDF preview requires the active editor window')
     }
     return sender
   }
 
-  function close(): Promise<void> {
+  function close(sender: WebContents): Promise<void> {
+    const session = sessions.get(sender)
     if (session) {
       session.unwatch()
       session.layouts.clear()
       session.active = undefined
     }
-    session = undefined
-    return releasePdfPreview()
+    sessions.delete(sender)
+    return sessions.size ? Promise.resolve() : releasePdfPreview()
   }
 
-  function document(id: string): PreviewSession {
+  function document(sender: WebContents, id: string): PreviewSession {
+    const session = sessions.get(sender)
     if (!session || session.id !== id) throw new Error('PDF preview released or cancelled')
     return session
   }
 
-  function layoutFor(id: string, layoutId: string): Layout {
-    const layout = document(id).active
+  function layoutFor(doc: PreviewSession, layoutId: string): Layout {
+    const layout = doc.active
     if (!layout || layout.id !== layoutId) throw new Error('PDF preview layout changed')
     return layout
   }
 
   ipcMain.handle('app:beginExportPreview', (event, html: string) => {
     const sender = editor(event)
-    void close()
-    const dispose = () => { void close() }
+    void close(sender)
+    const dispose = () => { void close(sender) }
     const navigate = (details: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>) => {
       if (details.isMainFrame && !details.isSameDocument) dispose()
     }
     sender.once('destroyed', dispose)
     sender.once('render-process-gone', dispose)
     sender.on('did-start-navigation', navigate)
-    session = {
+    const session: PreviewSession = {
       id: randomUUID(), html, layouts: new Map(), selection: 0,
       unwatch() {
         sender.removeListener('destroyed', dispose)
@@ -82,22 +85,23 @@ export function registerExportPreviewIpc(getWindow: () => BrowserWindow | null):
         sender.removeListener('did-start-navigation', navigate)
       }
     }
+    sessions.set(sender, session)
     return session.id
   })
 
   ipcMain.handle('app:previewExport', async (event, id: string, input: unknown) => {
-    editor(event)
-    const doc = document(id)
+    const sender = editor(event)
+    const doc = document(sender, id)
     const selection = ++doc.selection
     const check = () => {
-      if (session !== doc || doc.selection !== selection) throw new Error('PDF preview released or cancelled')
+      if (sessions.get(sender) !== doc || doc.selection !== selection) throw new Error('PDF preview released or cancelled')
     }
     const options = normalizeExportOptions(input)
     const key = JSON.stringify(options)
     let layout = doc.layouts.get(key)
     if (doc.active !== layout) {
       doc.active = undefined
-      void releasePdfPreview()
+      if (sessions.size === 1) void releasePdfPreview()
     }
     if (!layout) {
       const job = printing.then(async () => {
@@ -118,18 +122,31 @@ export function registerExportPreviewIpc(getWindow: () => BrowserWindow | null):
   })
 
   ipcMain.handle('app:previewExportPage', async (event, id: string, layoutId: string, page: number) => {
-    editor(event)
-    const doc = document(id)
+    const sender = editor(event)
+    const doc = document(sender, id)
     const selection = doc.selection
-    const layout = layoutFor(id, layoutId)
+    const layout = layoutFor(doc, layoutId)
     const cached = layout.pages.get(page)
     if (cached) {
       layout.pages.delete(page)
       layout.pages.set(page, cached)
       return cached
     }
-    const result = await previewPdfPage(layout.pdf, page)
-    if (session !== doc || selection !== doc.selection) throw new Error('PDF preview layout changed')
+    // The rasterizer has one live PDF. Serialize requests from different
+    // editors so one document cannot dispose another's page mid-capture.
+    const check = () => {
+      if (sessions.get(sender) !== doc || selection !== doc.selection) throw new Error('PDF preview layout changed')
+    }
+    const render = () => {
+      check()
+      return previewPdfPage(layout.pdf, page)
+    }
+    const job = rasterizing ? rasterizing.then(render) : render()
+    const clear = () => { if (rasterizing === pending) rasterizing = undefined }
+    const pending = job.then(clear, clear)
+    rasterizing = pending
+    const result = await job
+    check()
     const bytes = result.image.length * 2
     if (bytes <= 8 * 1024 * 1024 && !layout.pages.has(result.page)) {
       layout.pages.set(result.page, result)
@@ -145,18 +162,18 @@ export function registerExportPreviewIpc(getWindow: () => BrowserWindow | null):
   })
 
   ipcMain.handle('app:saveExportPreview', async (event, id: string, layoutId: string, defaultName: string) => {
-    editor(event)
-    const doc = document(id)
+    const sender = editor(event)
+    const doc = document(sender, id)
     const selection = doc.selection
-    layoutFor(id, layoutId)
-    const result = await dialog.showSaveDialog(getWindow()!, {
+    layoutFor(doc, layoutId)
+    const result = await dialog.showSaveDialog(getWindow(event.sender)!, {
       defaultPath: basename(defaultName), filters: [{ name: 'PDF', extensions: ['pdf'] }]
     })
     if (result.canceled || !result.filePath) return false
     const currentPdf = () => {
       editor(event)
-      if (document(id).selection !== selection) throw new Error('PDF preview layout changed')
-      return layoutFor(id, layoutId).pdf
+      if (document(sender, id).selection !== selection) throw new Error('PDF preview layout changed')
+      return layoutFor(doc, layoutId).pdf
     }
     const pdf = currentPdf()
     const target = result.filePath
@@ -171,7 +188,7 @@ export function registerExportPreviewIpc(getWindow: () => BrowserWindow | null):
   })
 
   ipcMain.handle('app:releaseExportPreview', (event, id: string) => {
-    editor(event)
-    if (session?.id === id) return close()
+    const sender = editor(event)
+    if (sessions.get(sender)?.id === id) return close(sender)
   })
 }

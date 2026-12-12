@@ -238,7 +238,7 @@ test('preload and IPC preserve legacy return values while forwarding preview and
     './recoveryIpc': { registerRecoveryIpc() {} },
     electron: { app: {}, dialog: { showSaveDialog: async () => cancel ? { canceled: true } : { filePath: 'test.docx' } }, shell: { openExternal: async url => opened.push(url) }, clipboard: {}, BrowserWindow: {}, ipcMain: { handle: (key, fn) => handlers.set(key, fn) } },
     'node:fs': { ...require('node:fs'), promises: { writeFile: async () => {} } },
-    './window': { getMainWindow: () => ({ webContents: sender }) }, './menu': {}, './locale': { getLocale: () => 'en' }, '../shared/i18n': { translate: (_l, key) => key }, './fileAssociation': {}, './updater': {}, './folderSearch': {},
+    './window': { getMainWindow: owner => ({ webContents: owner }) }, './menu': {}, './locale': { getLocale: () => 'en' }, '../shared/i18n': { translate: (_l, key) => key }, './fileAssociation': {}, './updater': {}, './folderSearch': {},
     './exportWindow': {
       releasePdfPreview: async () => { calls.push(['release']) },
       previewPdfPage: async (...args) => { calls.push(['page', ...args]); return { image: 'data:image/png;base64,fixture', page: 2, pageCount: 3 } },
@@ -258,6 +258,11 @@ test('preload and IPC preserve legacy return values while forwarding preview and
   const preview = await api.previewExport(session, selected)
   assert.equal(typeof preview.layoutId, 'string')
   assert.equal(preview.pdf, undefined)
+  const second = Object.assign(new (require('node:events').EventEmitter)(), { isDestroyed: () => false, mainFrame: {} })
+  const other = { sender: second, senderFrame: second.mainFrame }
+  const secondSession = await handlers.get('app:beginExportPreview')(other, '<p>Second</p>')
+  await assert.rejects(handlers.get('app:previewExportPage')(other, session, preview.layoutId, 1), /cancelled/)
+  await handlers.get('app:releaseExportPreview')(other, secondSession)
   const raster = await api.previewExportPage(session, preview.layoutId, 2)
   assert.equal(raster.page, 2)
   assert.equal(raster.pageCount, 3)

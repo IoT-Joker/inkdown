@@ -10,7 +10,7 @@ export function registerRecoveryIpc(): void {
   const directory = join(app.getPath('userData'), 'recovery')
   let tail: Promise<unknown> = Promise.resolve()
   function enqueue<T>(event: IpcMainEvent | IpcMainInvokeEvent, operation: () => Promise<T>): Promise<T> {
-    const contents = getMainWindow()?.webContents
+    const contents = getMainWindow(event.sender)?.webContents
     if (!contents || event.sender !== contents || event.senderFrame !== contents.mainFrame) {
       return Promise.reject(new Error('Recovery is restricted to the editor window'))
     }
@@ -28,7 +28,7 @@ export function registerRecoveryIpc(): void {
       .catch(() => null)
       .then(failed => {
         try {
-          const contents = getMainWindow()?.webContents
+          const contents = getMainWindow(event.sender)?.webContents
           if ((!failed || failed.length) && contents && event.sender === contents && event.senderFrame === contents.mainFrame) {
             dialog.showErrorBox(translate(getLocale(), 'app.name'), translate(getLocale(), 'recovery.finishError'))
           }

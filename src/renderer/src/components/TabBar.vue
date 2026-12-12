@@ -1,16 +1,57 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { isDirty, state, closeTab, tabLabel, moveTab } from '../store'
 import { displayShortcutFor, executeCommand } from '../composables/useCommands'
-import { useFile } from '../composables/useFile'
+import { moveToWindow, useFile } from '../composables/useFile'
 import { useI18n } from '../composables/useI18n'
 
 const { t } = useI18n()
 const tabs = computed(() => state.tabs)
 const list = ref<HTMLElement | null>(null)
-watch(() => state.activeId, () => {
-  nextTick(() => list.value?.querySelector('[aria-selected="true"]')?.closest('.tab')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }))
+const strip = ref<HTMLElement | null>(null)
+const overflow = ref(false)
+const atStart = ref(true)
+const atEnd = ref(true)
+let resize: ResizeObserver | undefined
+
+function revealActive(): void {
+  list.value?.querySelector('[aria-selected="true"]')?.closest('.tab')
+    ?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+
+function updateEdges(): void {
+  const el = list.value
+  if (!el) return
+  atStart.value = el.scrollLeft <= 1
+  atEnd.value = el.scrollLeft + el.clientWidth >= el.scrollWidth - 1
+}
+
+onMounted(() => {
+  const el = list.value!, track = strip.value!
+  resize = new ResizeObserver(() => {
+    // Measure against the full slot so showing the arrows can't cause a resize loop.
+    overflow.value = track.offsetWidth > el.parentElement!.clientWidth
+    nextTick(() => { revealActive(); updateEdges() })
+  })
+  resize.observe(el.parentElement!)
+  resize.observe(track)
 })
+onBeforeUnmount(() => resize?.disconnect())
+watch(() => state.activeId, revealActive, { flush: 'post' })
+
+function scrollTabs(direction: number): void {
+  const el = list.value
+  if (el) el.scrollLeft += direction * Math.max(100, el.clientWidth * 0.7)
+}
+
+function onWheel(event: WheelEvent): void {
+  const el = list.value
+  if (!el || !overflow.value || event.ctrlKey || event.metaKey || event.shiftKey ||
+      Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return
+  event.preventDefault()
+  const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? el.clientWidth : 1
+  el.scrollLeft += event.deltaY * scale
+}
 
 const pathMenu = ref<HTMLElement | null>(null)
 const menuTabId = ref<string | null>(null)
@@ -47,10 +88,19 @@ function menuKeys(event: KeyboardEvent): void {
   items[next].focus()
 }
 
-async function tabAction(action: 'save' | 'copy' | 'reveal'): Promise<void> {
+const movingId = ref<string | null>(null)
+async function detach(id: string, drag: boolean): Promise<void> {
+  const tab = tabs.value.find(item => item.id === id)
+  if (!tab || movingId.value) return
+  movingId.value = id
+  try { await moveToWindow(tab, drag) } finally { movingId.value = null }
+}
+
+async function tabAction(action: 'save' | 'copy' | 'reveal' | 'detach'): Promise<void> {
   const tab = menuTab.value
   pathMenu.value?.hidePopover()
   if (!tab) return
+  if (action === 'detach') return detach(tab.id, false)
   if (action === 'save') { await useFile().saveTab(tab); return }
   const path = tab.filePath
   if (!path) return
@@ -128,7 +178,7 @@ function onDragStart(id: string, e: DragEvent): void {
   focusBeforeDrag?.focus({ preventScroll: true })
   draggingId.value = id
   // 必须设置 data，否则部分平台上拖拽不会触发
-  e.dataTransfer?.setData('text/plain', id)
+  e.dataTransfer?.setData('application/x-inkdown-tab', id)
   if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
 }
 
@@ -151,10 +201,14 @@ function onDrop(id: string, e: DragEvent): void {
   moveTab(from, id, dropBefore.value)
 }
 
-function onDragEnd(): void {
+function onDragEnd(event: DragEvent): void {
+  const id = draggingId.value
   focusBeforeDrag?.focus({ preventScroll: true })
   focusBeforeDrag = null
   resetDrag()
+  // Native dragend also fires for cancelled drags. The main process
+  // checks the actual cursor against the window's screen bounds.
+  if (id && event.dataTransfer?.dropEffect === 'none') void detach(id, true)
 }
 
 function resetDrag(): void {
@@ -165,36 +219,46 @@ function resetDrag(): void {
 
 <template>
   <div class="tab-bar">
-    <div ref="list" class="tab-list" role="tablist" :aria-label="t('tab.documents')">
-      <div
-        v-for="(tab, index) in tabs"
-        :key="tab.id"
-        class="tab"
-        :class="{
-          active: tab.id === state.activeId,
-          dragging: tab.id === draggingId,
-          'drop-before': tab.id === overId && dropBefore,
-          'drop-after': tab.id === overId && !dropBefore
-        }"
-        :title="(tab.filePath || tab.title) + (isDirty(tab) ? t('tab.unsaved') : '')"
-        draggable="true"
-        @contextmenu.prevent.stop="openPathMenu(tab.id, $event.clientX, $event.clientY)"
-        @click="selectTab(tab.id)"
-        @mousedown.left="rememberDragFocus(tab.id)"
-        @mousedown.middle="onClose(tab.id, $event)"
-        @dragstart="onDragStart(tab.id, $event)"
-        @dragover="onDragOver(tab.id, $event)"
-        @drop="onDrop(tab.id, $event)"
-        @dragend="onDragEnd"
-      >
-        <button class="tab-title" role="tab" aria-haspopup="menu" :id="'tab-button-' + tab.id" aria-controls="document-panel"
-          :aria-selected="tab.id === state.activeId" :tabindex="tab.id === state.activeId ? 0 : -1"
-          @keydown="navigateTab($event, index)">{{ tabLabel(tab) }}</button>
-        <button class="tab-close" :title="`${t('tab.close')} (${displayShortcutFor('file:closeTab')})`" @click="onClose(tab.id, $event)">×</button>
+    <div class="tabs-slot" @wheel="onWheel">
+      <div ref="list" class="tab-list" @scroll.passive="updateEdges">
+        <div ref="strip" class="tab-strip" role="tablist" :aria-label="t('tab.documents')">
+          <div
+            v-for="(tab, index) in tabs"
+            :key="tab.id"
+            class="tab"
+            :class="{
+              active: tab.id === state.activeId,
+              dragging: tab.id === draggingId,
+              'drop-before': tab.id === overId && dropBefore,
+              'drop-after': tab.id === overId && !dropBefore
+            }"
+            :title="(tab.filePath || tab.title) + (isDirty(tab) ? t('tab.unsaved') : '')"
+            :draggable="!movingId"
+            :aria-busy="movingId === tab.id"
+            @contextmenu.prevent.stop="openPathMenu(tab.id, $event.clientX, $event.clientY)"
+            @click="selectTab(tab.id)"
+            @mousedown.left="rememberDragFocus(tab.id)"
+            @mousedown.middle="onClose(tab.id, $event)"
+            @dragstart="onDragStart(tab.id, $event)"
+            @dragover="onDragOver(tab.id, $event)"
+            @drop="onDrop(tab.id, $event)"
+            @dragend="onDragEnd"
+          >
+            <button class="tab-title" role="tab" aria-haspopup="menu" :id="'tab-button-' + tab.id" aria-controls="document-panel"
+              :aria-selected="tab.id === state.activeId" :tabindex="tab.id === state.activeId ? 0 : -1"
+              @keydown="navigateTab($event, index)">{{ tabLabel(tab) }}</button>
+            <button class="tab-close" :title="`${t('tab.close')} (${displayShortcutFor('file:closeTab')})`" @click="onClose(tab.id, $event)">×</button>
+          </div>
+        </div>
+      </div>
+      <div v-if="overflow" class="tab-scroll">
+        <button :disabled="atStart" :aria-label="t('tab.scrollLeft')" :title="t('tab.scrollLeft')" @click="scrollTabs(-1)">‹</button>
+        <button :disabled="atEnd" :aria-label="t('tab.scrollRight')" :title="t('tab.scrollRight')" @click="scrollTabs(1)">›</button>
       </div>
     </div>
     <div ref="pathMenu" popover="auto" role="menu" class="tab-path-menu" :aria-label="t('tab.pathMenu')"
       @keydown="menuKeys" @focusout="onMenuFocusOut">
+      <button role="menuitem" :disabled="!!movingId" @click="tabAction('detach')">{{ t('tab.newWindow') }}</button>
       <button role="menuitem" :disabled="!menuTab?.filePath" @click="tabAction('copy')">{{ t('tab.copyPath') }}</button>
       <button role="menuitem" :disabled="!menuTab?.filePath" @click="tabAction('reveal')">{{ t('tree.reveal') }}</button>
       <button v-if="menuTab && !menuTab.filePath" role="menuitem" @click="tabAction('save')">{{ t('tab.saveFirst') }}</button>
@@ -255,8 +319,20 @@ function resetDrag(): void {
 .tab-path-menu button:disabled { color: var(--ty-muted); opacity: .6; cursor: default; }
 .path-feedback { align-self: center; color: var(--ty-muted); font-size: 12px; white-space: nowrap; }
 .path-feedback:not(:empty) { margin-inline: 8px; }
+.tabs-slot { display: flex; flex: 1; min-width: 0; }
+.tab-strip { display: flex; width: max-content; height: 100%; }
+.tab-scroll { display: flex; border-left: 1px solid var(--ty-border); }
+.tab-scroll button {
+  border: 0;
+  background: transparent;
+  color: var(--ty-text);
+  font-size: 19px;
+  width: 28px;
+  cursor: pointer;
+}
+.tab-scroll button:disabled { color: var(--ty-muted); opacity: .45; cursor: default; }
+.tab-scroll button:enabled:hover { background: var(--ty-hover); }
 .tab-list {
-  display: flex;
   flex: 1;
   min-width: 0;
   overflow-x: auto;
@@ -269,12 +345,12 @@ function resetDrag(): void {
   display: flex;
   align-items: center;
   gap: 6px;
-  max-width: 190px;
-  min-width: 90px;
+  max-width: 210px;
+  min-width: 100px;
   padding: 0 8px 0 12px;
   border-right: 1px solid var(--ty-border);
   font-size: 12px;
-  color: var(--ty-muted);
+  color: color-mix(in srgb, var(--ty-muted) 70%, var(--ty-text));
   cursor: pointer;
   white-space: nowrap;
 }
@@ -287,6 +363,7 @@ function resetDrag(): void {
   box-shadow: inset 0 2px 0 var(--ty-accent);
 }
 /* 拖拽中：半透明，并给出插入位置的指示线 */
+.tab[aria-busy="true"], .tab[aria-busy="true"] .tab-title { cursor: progress; }
 .tab.dragging {
   opacity: 0.45;
 }
@@ -319,9 +396,10 @@ function resetDrag(): void {
 }
 .tab-close {
   flex: none;
-  width: 16px;
-  height: 16px;
-  line-height: 14px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  line-height: 18px;
   border: 0;
   border-radius: 3px;
   background: transparent;
@@ -334,7 +412,7 @@ function resetDrag(): void {
 .tab.active .tab-close {
   opacity: 0.7;
 }
-.tab-close:hover {
+.tab .tab-close:is(:hover, :focus-visible) {
   background: var(--ty-hover-strong);
   opacity: 1;
 }

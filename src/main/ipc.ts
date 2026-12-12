@@ -1,4 +1,4 @@
-import { app, dialog, ipcMain, shell, clipboard, BrowserWindow } from 'electron'
+import { app, dialog, ipcMain, shell, clipboard, BrowserWindow, type WebContents } from 'electron'
 import { promises as fsp, constants } from 'node:fs'
 import { realpathSync, statSync, watch, type BigIntStats, type FSWatcher } from 'node:fs'
 import { basename, dirname, extname, join, resolve } from 'node:path'
@@ -38,15 +38,17 @@ interface DocumentWatch {
   ownVersions: Map<string, 'pending' | 'installed'>
 }
 
-const watchers = new Map<string, DocumentWatch>()
+// Track each renderer independently. Saving suppresses only the writer's
+// notification and closing one window cannot unsubscribe another editor.
+const windowWatches = new Map<WebContents, Map<string, DocumentWatch>>()
 
 // File identity and data timestamp survive moving the flushed temporary file.
 function dataVersion(stat: BigIntStats): string {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`
 }
 
-async function installDocument(temporary: string, target: string, filePath: string): Promise<void> {
-  const versions = watchers.get(filePath)?.ownVersions
+async function installDocument(temporary: string, target: string, filePath: string, owner: WebContents): Promise<void> {
+  const versions = windowWatches.get(owner)?.get(filePath)?.ownVersions
   if (!versions) return fsp.rename(temporary, target)
 
   const version = dataVersion(await fsp.stat(temporary, { bigint: true }))
@@ -105,6 +107,11 @@ async function readDirTree(dir: string, depth: number): Promise<DirEntry[]> {
 
 export function registerIpc(): void {
   registerRecoveryIpc()
+  ipcMain.handle('app:markdownShellNew', async (_event, enable?: unknown) => {
+    if (enable !== undefined && typeof enable !== 'boolean') throw new TypeError('Expected a boolean')
+    const { manageMarkdownShellNew } = await import('./markdownShellNew')
+    return manageMarkdownShellNew(enable)
+  })
   // 语言：渲染层启动时读取，切换时写回并重建菜单
   ipcMain.handle('i18n:getLocale', () => getLocale())
   ipcMain.handle('i18n:setLocale', async (_e, locale: LocaleCode) => {
@@ -139,7 +146,7 @@ export function registerIpc(): void {
   ipcMain.handle('fs:readFile', async (_e, filePath: string) => {
     const stat = await fsp.stat(filePath)
     if (stat.size > LARGE_FILE_BYTES) {
-      const win = getMainWindow()
+      const win = getMainWindow(_e.sender)
       const mb = Math.round((stat.size / 1024 / 1024) * 10) / 10
       const { response } = await dialog.showMessageBox(win!, {
         type: 'warning',
@@ -163,30 +170,40 @@ export function registerIpc(): void {
     return { filePath, content, mtimeMs: stat.mtimeMs }
   })
 
+  const saving = new Set<string>()
   ipcMain.handle('fs:writeFile', async (_e, filePath: string, content: string, expectedContent?: string) => {
-    if (expectedContent !== undefined) {
-      const disk = await fsp.readFile(filePath, 'utf8')
-      if (disk.replace(/\r\n/g, '\n') !== expectedContent.replace(/\r\n/g, '\n')) {
-        throw new Error(translate(getLocale(), 'notice.saveConflict'))
-      }
-    }
     // Replace only a completely written, flushed sibling file. An interrupted
     // write must not truncate the user's current document.
     const target = await fsp.realpath(filePath).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error
       return resolve(filePath)
     })
-    const temporary = join(dirname(target), `.${basename(target)}.${randomUUID()}.tmp`)
-    const mode = await fsp.stat(target).then((stat) => stat.mode, () => undefined)
-    const handle = await fsp.open(temporary, 'wx', mode)
+    // Two editors can have the same file open. The disk comparison and
+    // replacement must run together, even if both windows autosave at once.
+    const key = process.platform === 'win32' ? target.toLowerCase() : target
+    if (saving.has(key)) throw new Error(translate(getLocale(), 'notice.saveConflict'))
+    saving.add(key)
     try {
-      try { await handle.writeFile(content, 'utf8'); await handle.sync() } finally { await handle.close() }
-      await installDocument(temporary, target, filePath)
+      if (expectedContent !== undefined) {
+        const disk = await fsp.readFile(filePath, 'utf8')
+        if (disk.replace(/\r\n/g, '\n') !== expectedContent.replace(/\r\n/g, '\n')) {
+          throw new Error(translate(getLocale(), 'notice.saveConflict'))
+        }
+      }
+      const temporary = join(dirname(target), `.${basename(target)}.${randomUUID()}.tmp`)
+      const mode = await fsp.stat(target).then((stat) => stat.mode, () => undefined)
+      const handle = await fsp.open(temporary, 'wx', mode)
+      try {
+        try { await handle.writeFile(content, 'utf8'); await handle.sync() } finally { await handle.close() }
+        await installDocument(temporary, target, filePath, _e.sender)
+      } finally {
+        await fsp.unlink(temporary).catch(() => {})
+      }
+      const stat = await fsp.stat(filePath)
+      return { filePath, mtimeMs: stat.mtimeMs }
     } finally {
-      await fsp.unlink(temporary).catch(() => {})
+      saving.delete(key)
     }
-    const stat = await fsp.stat(filePath)
-    return { filePath, mtimeMs: stat.mtimeMs }
   })
 
   ipcMain.handle('fs:readDir', async (_e, dir: string, depth = 1) => {
@@ -264,16 +281,17 @@ export function registerIpc(): void {
     return `assets/${basename(target)}`.split('\\').join('/')
   })
 
-  ipcMain.handle('fs:watch', async (_e, filePath: string) => watchDocument(filePath))
+  ipcMain.handle('fs:watch', async (_e, filePath: string) => watchDocument(filePath, _e.sender))
 
   ipcMain.handle('fs:unwatch', async (_e, filePath: string) => {
-    watchers.get(filePath)?.watcher.close()
-    watchers.delete(filePath)
+    const watches = windowWatches.get(_e.sender)
+    watches?.get(filePath)?.watcher.close()
+    watches?.delete(filePath)
     return true
   })
 
-  ipcMain.handle('dialog:openFile', async () => {
-    const win = getMainWindow()
+  ipcMain.handle('dialog:openFile', async (_e) => {
+    const win = getMainWindow(_e.sender)
     const result = await dialog.showOpenDialog(win!, {
       properties: ['openFile', 'multiSelections'],
       filters: [
@@ -284,8 +302,8 @@ export function registerIpc(): void {
     return result.canceled ? [] : result.filePaths
   })
 
-  ipcMain.handle('dialog:openImage', async () => {
-    const win = getMainWindow()
+  ipcMain.handle('dialog:openImage', async (_e) => {
+    const win = getMainWindow(_e.sender)
     const result = await dialog.showOpenDialog(win!, {
       properties: ['openFile'],
       filters: [
@@ -298,8 +316,8 @@ export function registerIpc(): void {
     return result.canceled ? null : (result.filePaths[0] ?? null)
   })
 
-  ipcMain.handle('dialog:openFolder', async () => {
-    const win = getMainWindow()
+  ipcMain.handle('dialog:openFolder', async (_e) => {
+    const win = getMainWindow(_e.sender)
     const result = await dialog.showOpenDialog(win!, { properties: ['openDirectory'] })
     if (result.canceled || !result.filePaths.length) return null
     const dir = result.filePaths[0]
@@ -307,7 +325,7 @@ export function registerIpc(): void {
   })
 
   ipcMain.handle('dialog:saveAs', async (_e, defaultName: string) => {
-    const win = getMainWindow()
+    const win = getMainWindow(_e.sender)
     const result = await dialog.showSaveDialog(win!, {
       defaultPath: defaultName,
       filters: [{ name: 'Markdown', extensions: ['md'] }]
@@ -316,7 +334,7 @@ export function registerIpc(): void {
   })
 
   ipcMain.handle('dialog:saveFile', async (_e, defaultName: string, content: string) => {
-    const win = getMainWindow()
+    const win = getMainWindow(_e.sender)
     const result = await dialog.showSaveDialog(win!, { defaultPath: defaultName })
     if (result.canceled || !result.filePath) return null
     await fsp.writeFile(result.filePath, content, 'utf8')
@@ -330,7 +348,7 @@ export function registerIpc(): void {
   ipcMain.handle(
     'app:exportDocx',
     async (_e, markdown: string, defaultName: string, title: string, html?: string, options?: ExportFileOptions) => {
-      const win = getMainWindow()
+      const win = getMainWindow(_e.sender)
       const result = await dialog.showSaveDialog(win!, {
         defaultPath: defaultName,
         filters: [{ name: 'Word 文档', extensions: ['docx'] }]
@@ -355,7 +373,7 @@ export function registerIpc(): void {
   )
 
   ipcMain.handle('dialog:message', async (_e, message: string, detail: string, buttons: string[]) => {
-    const win = getMainWindow()
+    const win = getMainWindow(_e.sender)
     const result = await dialog.showMessageBox(win!, {
       type: 'question',
       message,
@@ -368,7 +386,7 @@ export function registerIpc(): void {
   })
 
   ipcMain.handle('shell:openLocalLink', async (event, path: unknown) => {
-    if (event.sender !== getMainWindow()?.webContents || event.senderFrame !== event.sender.mainFrame) {
+    if (event.sender !== getMainWindow(event.sender)?.webContents || event.senderFrame !== event.sender.mainFrame) {
       throw new Error('Local links require the editor window')
     }
     const kind = localLinkFileKind(path)
@@ -416,18 +434,18 @@ export function registerIpc(): void {
   })
 
   ipcMain.handle('window:setTitle', (_e, title: string) => {
-    getMainWindow()?.setTitle(title)
+    getMainWindow(_e.sender)?.setTitle(title)
   })
 
   ipcMain.handle('window:setFullScreen', (_e, flag: boolean) => {
-    getMainWindow()?.setFullScreen(flag)
-    return getMainWindow()?.isFullScreen() ?? false
+    getMainWindow(_e.sender)?.setFullScreen(flag)
+    return getMainWindow(_e.sender)?.isFullScreen() ?? false
   })
 
-  ipcMain.handle('window:isFullScreen', () => getMainWindow()?.isFullScreen() ?? false)
+  ipcMain.handle('window:isFullScreen', (_e) => getMainWindow(_e.sender)?.isFullScreen() ?? false)
 
-  ipcMain.handle('window:toggleDevTools', () => {
-    getMainWindow()?.webContents.toggleDevTools()
+  ipcMain.handle('window:toggleDevTools', (_e) => {
+    getMainWindow(_e.sender)?.webContents.toggleDevTools()
   })
 
   /**
@@ -510,7 +528,7 @@ export function registerIpc(): void {
     setAutoCheckEnabled(!!enabled)
   })
 
-  ipcMain.handle('app:quit', () => app.quit())
+  ipcMain.handle('app:quit', event => getMainWindow(event.sender)?.close())
 }
 
 async function writeUniqueImage(dir: string, stem: string, ext: string, write: (path: string) => Promise<void>): Promise<string> {
@@ -525,7 +543,14 @@ async function writeUniqueImage(dir: string, stem: string, ext: string, write: (
   }
 }
 
-function watchDocument(filePath: string): boolean {
+function watchDocument(filePath: string, owner: WebContents): boolean {
+  let watches = windowWatches.get(owner)
+  if (!watches) {
+    watches = new Map()
+    windowWatches.set(owner, watches)
+    owner.once('destroyed', () => closeWindowWatchers(owner))
+  }
+  const watchers = watches
   if (watchers.has(filePath)) return true
   try {
     const target = realpathSync.native(filePath)
@@ -546,7 +571,7 @@ function watchDocument(filePath: string): boolean {
         // Our writer only renames into this name. A named in-place change is
         // external even if the editor preserved the size and modification time.
         if ((!name || event === 'rename') && ownVersions.has(version)) return
-        getMainWindow()?.webContents.send('fs:fileChanged', filePath, Number(stat.mtimeNs) / 1e6)
+        owner.send('fs:fileChanged', filePath, Number(stat.mtimeNs) / 1e6)
       } catch { /* File may have been deleted or moved. */ }
     })
     watcher.on('error', () => {
@@ -558,9 +583,13 @@ function watchDocument(filePath: string): boolean {
   } catch { return false }
 }
 
+function closeWindowWatchers(owner: WebContents): void {
+  windowWatches.get(owner)?.forEach(({ watcher }) => watcher.close())
+  windowWatches.delete(owner)
+}
+
 export function closeAllWatchers(): void {
-  watchers.forEach(({ watcher }) => watcher.close())
-  watchers.clear()
+  for (const owner of windowWatches.keys()) closeWindowWatchers(owner)
 }
 
 export function broadcast(channel: string, ...args: unknown[]): void {

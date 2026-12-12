@@ -1,5 +1,5 @@
 import { shallowReactive } from 'vue'
-import { closeTab, getActiveTab, isDirty, pathKey, pushRecent, updateRecentPath, settings, state, type Tab } from '../store'
+import { closeTab, closedTabEditor, createTab, type TabTransfer, getActiveTab, isDirty, pathKey, pushRecent, updateRecentPath, settings, state, type Tab } from '../store'
 import { translate } from '../../../shared/i18n'
 import { currentLocale } from './useI18n'
 
@@ -100,6 +100,39 @@ function flushActiveEdits(tab: Tab): void {
     const editor = (window as unknown as { __inkdownMuya?: { flush(): void } }).__inkdownMuya
     editor?.flush()
   }
+}
+
+// Recheck after the destination loads: typing, auto-save and closing the
+// original tab must never replace newer work with a stale snapshot.
+export async function moveToWindow(tab: Tab, drag: boolean): Promise<void> {
+  let prepared = 0
+  try {
+    await Promise.all([pendingSaves.get(tab), pendingMoves.get(tab)])
+    if (!state.tabs.includes(tab)) return
+    flushActiveEdits(tab)
+    const { filePath, title, content, savedContent, mtimeMs, readingMode } = tab
+    const view = closedTabEditor.capture?.(tab) ?? { mode: state.viewMode, columns: state.wysiwygColumns }
+    const snapshot: TabTransfer = {
+      document: { filePath, title, content, savedContent, mtimeMs, readingMode },
+      view: JSON.parse(JSON.stringify(view))
+    }
+    prepared = await window.inkdown.prepareTab(snapshot, drag)
+    if (prepared === 0) return
+    const unchanged = () => {
+      flushActiveEdits(tab)
+      return state.tabs.includes(tab) && !pendingSaves.has(tab) && !pendingMoves.has(tab) &&
+        tab.content === content && tab.filePath === filePath && tab.savedContent === savedContent &&
+        tab.title === title && tab.mtimeMs === mtimeMs && tab.readingMode === readingMode
+    }
+    if (prepared > 0 && await window.inkdown.finishTab(prepared, unchanged()) && unchanged()) {
+      if (state.tabs.length === 1) createTab()
+      closeTab(tab.id, true)
+      return
+    }
+  } catch {
+    if (prepared > 0) await window.inkdown.finishTab(prepared, false).catch(() => {})
+  }
+  if (state.tabs.includes(tab)) state.notice = { text: t('tab.transferFailed') }
 }
 
 /** 文件读写与标签页管理。所有磁盘操作都经由 preload 桥接。 */

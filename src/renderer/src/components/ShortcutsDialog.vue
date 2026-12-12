@@ -35,6 +35,8 @@ const groups = computed<Group[]>(() => [
       { id: 'file:saveAs', labelKey: 'menu.file.saveAs' },
       { id: 'file:closeTab', labelKey: 'menu.file.closeTab' },
       { id: 'file:reopenClosed', labelKey: 'menu.file.reopenClosed' },
+      { id: 'file:nextTab', labelKey: 'menu.file.nextTab' },
+      { id: 'file:previousTab', labelKey: 'menu.file.previousTab' },
       { id: 'file:print', labelKey: 'menu.file.print' },
       { id: 'app:preferences', labelKey: 'menu.file.preferences' }
     ]
