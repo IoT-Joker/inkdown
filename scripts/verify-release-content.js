@@ -22,7 +22,14 @@ const buf = fs.readFileSync(asar)
  * 注意不要用 import 路径（打包时会被内联，字符串消失）或纯类型名（编译后不存在）。
  */
 const FEATURES = [
-  // 1.5.0 新增
+  // 1.6.0 新增
+  ['selectionWordCount', '选字统计'],
+  ['parkSession', '标签独立窗口：会话停放'],
+  ['resumeRendering', '标签独立窗口：渲染恢复'],
+  ['orbEnabled', '工具圆盘开关'],
+  ['editor-session', '独立会话层'],
+  ['markdownShellNew', 'Windows 右键新建 Markdown'],
+  // 1.5.0（保留，确认没有回退）
   ['FileDiffDialog', '文件差异对比对话框'],
   ['tableClipboard', '表格复制'],
   ['localLink', '本地链接处理'],
