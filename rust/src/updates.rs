@@ -1,4 +1,4 @@
-//! Separate GitHub channel for the native program. Never install automatically
+//! Use the same GitHub stable manifest as Inkdown 1.x. Never install automatically
 //! on startup. The user starts the download and launches the verified setup.
 use super::*;
 use semver::Version;
@@ -72,7 +72,7 @@ impl Package {
         let dir = root.join("updates");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!(
-            "Inkdown-Rust-Setup-{}-{}-{}.exe",
+            "Inkdown-Setup-{}-{}-{}.exe",
             self.version,
             std::process::id(),
             unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
@@ -132,6 +132,84 @@ enum ResultState {
     Retry(Package),
     Ready(Package, Vec<u8>),
 }
+// JSON is a YAML subset accepted by electron-updater. Our publisher writes
+// both hashes from the same binary so native and legacy clients agree.
+#[derive(Deserialize)]
+struct Manifest {
+    version: String,
+    path: String,
+    sha512: String,
+    files: Vec<ManifestFile>,
+}
+#[derive(Deserialize)]
+struct ManifestFile {
+    url: String,
+    sha512: String,
+    sha256: String,
+    size: usize,
+}
+fn manifest(bytes: &[u8], installed: &str) -> Option<ResultState> {
+    use base64::Engine;
+    let m: Manifest = serde_json::from_slice(bytes).ok()?;
+    let version = Version::parse(&m.version).ok()?;
+    if version.major < 2
+        || !version.pre.is_empty()
+        || !version.build.is_empty()
+        || m.files.len() != 1
+    {
+        return None;
+    }
+    let f = m.files.into_iter().next()?;
+    let name = format!("Inkdown-Setup-{version}.exe");
+    if m.path != name
+        || f.url != name
+        || f.sha512 != m.sha512
+        || base64::engine::general_purpose::STANDARD
+            .decode(&f.sha512)
+            .ok()?
+            .len()
+            != 64
+    {
+        return None;
+    }
+    let url = format!("https://github.com/IoT-Joker/inkdown/releases/download/v{version}/{name}");
+    validate(
+        version,
+        url,
+        f.size,
+        f.sha256,
+        Version::parse(installed).ok()?,
+    )
+}
+fn validate(
+    version: Version,
+    url: String,
+    size: usize,
+    hash: String,
+    current: Version,
+) -> Option<ResultState> {
+    let hash = hash.to_ascii_lowercase();
+    if hash.len() != 64
+        || !hash.bytes().all(|c| c.is_ascii_hexdigit())
+        || !(1..=96 * 1024 * 1024).contains(&size)
+    {
+        return None;
+    }
+    if version <= current {
+        return Some(ResultState::Current);
+    }
+    Some(ResultState::Download(Package {
+        version,
+        url,
+        size,
+        hash,
+    }))
+}
+fn discover() -> Option<ResultState> {
+    network::latest_manifest()
+        .and_then(|data| manifest(&data, VERSION))
+        .or_else(|| network::releases().and_then(|bytes| inspect(&bytes, VERSION)))
+}
 fn inspect(bytes: &[u8], installed: &str) -> Option<ResultState> {
     let current = Version::parse(installed).ok()?;
     let releases: Vec<Release> = serde_json::from_slice(bytes).ok()?;
@@ -152,7 +230,11 @@ fn inspect(bytes: &[u8], installed: &str) -> Option<ResultState> {
         {
             continue;
         }
-        let file = format!("Inkdown-Rust-Setup-{v}.exe");
+        let file = if v.pre.is_empty() {
+            format!("Inkdown-Setup-{v}.exe")
+        } else {
+            format!("Inkdown-Rust-Setup-{v}.exe")
+        };
         let url = format!("https://github.com/IoT-Joker/inkdown/releases/download/v{v}/{file}");
         if let Some(asset) = release
             .assets
@@ -166,22 +248,8 @@ fn inspect(bytes: &[u8], installed: &str) -> Option<ResultState> {
     let Some((version, a, url)) = best else {
         return Some(ResultState::NoChannel);
     };
-    if version <= current {
-        return Some(ResultState::Current);
-    }
-    let hash = a.digest?.strip_prefix("sha256:")?.to_ascii_lowercase();
-    if hash.len() != 64
-        || !hash.bytes().all(|c| c.is_ascii_hexdigit())
-        || !(1..=96 * 1024 * 1024).contains(&a.size)
-    {
-        return None;
-    }
-    Some(ResultState::Download(Package {
-        version,
-        url,
-        size: a.size,
-        hash,
-    }))
+    let hash = a.digest?.strip_prefix("sha256:")?.to_owned();
+    validate(version, url, a.size, hash, current)
 }
 #[derive(Default)]
 pub struct Updates {
@@ -206,7 +274,7 @@ impl Updates {
                     tr("正在检查", "Checking")
                 }
             ),
-            NoChannel => tr("暂无 Rust 版发布", "No Rust release yet").into(),
+            NoChannel => tr("暂无适用版本", "No compatible release").into(),
             Current => tr("已是最新", "Up to date").into(),
             Failed => tr("检查失败 · 重试", "Check failed · Retry").into(),
             Download(p) => format!(
@@ -261,9 +329,7 @@ impl Updates {
                         None => ResultState::Retry(p),
                     }
                 } else {
-                    network::releases()
-                        .and_then(|bytes| inspect(&bytes, VERSION))
-                        .unwrap_or(ResultState::Failed)
+                    discover().unwrap_or(ResultState::Failed)
                 };
                 let _ = tx.send(state);
             });
@@ -332,10 +398,53 @@ impl App {
 mod tests {
     use super::*;
     fn release(version: &str) -> serde_json::Value {
-        let name = format!("Inkdown-Rust-Setup-{version}.exe");
+        let name = if version.contains('-') {
+            format!("Inkdown-Rust-Setup-{version}.exe")
+        } else {
+            format!("Inkdown-Setup-{version}.exe")
+        };
         let url =
             format!("https://github.com/IoT-Joker/inkdown/releases/download/v{version}/{name}");
         serde_json::json!({"tag_name":format!("v{version}"),"draft":false,"prerelease":version.contains('-'),"assets":[{"name":name,"browser_download_url":url,"size":7,"digest":format!("sha256:{}",sha256(b"MZhello").unwrap())}]})
+    }
+    #[test]
+    fn unified_feed_checks_name_version_and_both_client_checksums() {
+        use base64::Engine;
+        let sha = base64::engine::general_purpose::STANDARD.encode([0u8; 64]);
+        let data=serde_json::json!({"version":"2.0.0","path":"Inkdown-Setup-2.0.0.exe","sha512":sha,
+            "files":[{"url":"Inkdown-Setup-2.0.0.exe","sha512":sha,"sha256":sha256(b"MZhello").unwrap(),"size":7}]}).to_string();
+        for from in ["1.6.0", "2.0.0-beta.1"] {
+            let Some(ResultState::Download(p)) = manifest(data.as_bytes(), from) else {
+                panic!()
+            };
+            assert!(p.valid(b"MZhello") && !p.valid(b"MZworld"));
+            assert!(p.url.ends_with("/v2.0.0/Inkdown-Setup-2.0.0.exe"));
+        }
+        for from in ["2.0.0", "2.1.0"] {
+            assert_eq!(manifest(data.as_bytes(), from), Some(ResultState::Current));
+        }
+        for invalid in [
+            data.replace("2.0.0", "2.0.0-beta.1"),
+            data.replace("Inkdown-Setup", "../Inkdown-Setup"),
+            data.replace("sha256", "other"),
+            data.replacen(&sha, "abc", 1),
+        ] {
+            assert!(manifest(invalid.as_bytes(), "1.6.0").is_none());
+        }
+    }
+    #[test]
+    #[ignore = "requires the published GitHub release"]
+    fn production_feed() {
+        let bytes = network::latest_manifest().expect("cannot load latest.yml");
+        let Some(ResultState::Download(p)) = manifest(&bytes, "1.6.0") else {
+            panic!("manifest did not identify stable upgrade")
+        };
+        assert!(p.version >= Version::parse(VERSION).unwrap());
+        assert!(p.download().is_some());
+        eprintln!(
+            "Verified latest.yml, {} {} bytes, SHA256 {}",
+            p.version, p.size, p.hash
+        );
     }
     #[test]
     fn check_sha256_and_tampered_downloads() {

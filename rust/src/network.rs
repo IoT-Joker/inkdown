@@ -6,6 +6,38 @@ use windows_sys::Win32::Networking::WinHttp::*;
 const MIB: usize = 1024 * 1024;
 const ASSET_PREFIX: &str = "https://github.com/IoT-Joker/inkdown/releases/download/";
 
+const LATEST: &str = "/IoT-Joker/inkdown/releases/latest/download/latest.yml";
+const DOWNLOAD: &str = "/IoT-Joker/inkdown/releases/download/v";
+
+pub fn latest_manifest() -> Option<Vec<u8>> {
+    fetch("github.com", LATEST, 64 * 1024, true, 15, Instant::now())
+}
+// Allow exactly one GitHub "latest" to versioned-manifest hop before its CDN.
+// Images and installers cannot use this exception.
+fn release_redirect(host: &str, path: &str, target: &str) -> Option<(&'static str, String, bool)> {
+    if host != "github.com" {
+        return None;
+    }
+    let (cdn, next) = split_https(target)?;
+    match cdn {
+        "github.com" if path == LATEST => {
+            let tag = next.strip_prefix(DOWNLOAD)?.strip_suffix("/latest.yml")?;
+            let v = semver::Version::parse(tag).ok()?;
+            if !v.pre.is_empty() || !v.build.is_empty() {
+                return None;
+            }
+            Some(("github.com", next.into(), true))
+        }
+        "release-assets.githubusercontent.com" => {
+            Some(("release-assets.githubusercontent.com", next.into(), false))
+        }
+        "objects.githubusercontent.com" => {
+            Some(("objects.githubusercontent.com", next.into(), false))
+        }
+        _ => None,
+    }
+}
+
 pub fn releases() -> Option<Vec<u8>> {
     fetch(
         "api.github.com",
@@ -140,14 +172,8 @@ fn fetch(
                 return None;
             }
             let url = String::from_utf16(&location[..size as usize / 2]).ok()?;
-            let (cdn, resource) = split_https(&url)?;
-            if !matches!(
-                cdn,
-                "release-assets.githubusercontent.com" | "objects.githubusercontent.com"
-            ) {
-                return None;
-            }
-            return fetch(cdn, resource, limit, false, seconds, start);
+            let (cdn, resource, follow) = release_redirect(host, path, &url)?;
+            return fetch(cdn, &resource, limit, follow, seconds, start);
         }
         if status != 200 {
             return None;
@@ -174,6 +200,29 @@ fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stable_manifest_can_only_follow_the_expected_release_path() {
+        let file = "https://github.com/IoT-Joker/inkdown/releases/download/v2.1.0/latest.yml";
+        let (_, path, follow) = release_redirect("github.com", LATEST, file).unwrap();
+        assert!(follow);
+        assert!(release_redirect("github.com", &path, file).is_none());
+        assert!(
+            release_redirect("github.com", LATEST, &file.replace("2.1.0", "2.1.0-beta.1"))
+                .is_none()
+        );
+        assert!(
+            release_redirect("github.com", LATEST, &file.replace("inkdown", "other")).is_none()
+        );
+        assert!(release_redirect("github.com", LATEST, "https://example.org/latest.yml").is_none());
+        assert!(
+            release_redirect(
+                "github.com",
+                &path,
+                "https://release-assets.githubusercontent.com/x?token=1"
+            )
+            .is_some()
+        );
+    }
     #[test]
     fn images_confined_to_public_hosts() {
         assert_eq!(

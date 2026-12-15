@@ -313,13 +313,7 @@ pub const ALL: &[Spec] = &[
     cmd!(5, "help:repo", "项目主页", "Project website", ""),
     cmd!(5, "help:feedback", "问题反馈", "Report a problem", ""),
     cmd!(5, "help:update", "检查更新", "Check for updates", ""),
-    cmd!(
-        5,
-        "help:about",
-        "关于 Inkdown Rust",
-        "About Inkdown Rust",
-        ""
-    ),
+    cmd!(5, "help:about", "关于 Inkdown", "About Inkdown", ""),
 ];
 const CN: [&str; 6] = [
     "文件(&F)",
@@ -332,7 +326,7 @@ const CN: [&str; 6] = [
 const EN: [&str; 6] = ["&File", "&Edit", "&Paragraph", "F&ormat", "&View", "&Help"];
 const FIRST: usize = 1000;
 const RECENT: usize = 1500;
-const CLEAR: usize = 1520;
+const CLEAR: usize = RECENT + crate::settings::MAX_RECENT;
 
 pub fn chord(k: u16) -> Option<String> {
     shortcut(k, down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT))

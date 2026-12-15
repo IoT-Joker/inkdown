@@ -4,8 +4,8 @@ fn main() {
     winresource::WindowsResource::new()
         .set_manifest_file("inkdown.manifest")
         .set_icon("../build/icon.ico")
-        .set("ProductName", "Inkdown Rust")
-        .set("FileDescription", "Inkdown Rust")
+        .set("ProductName", "Inkdown")
+        .set("FileDescription", "Inkdown")
         .compile()
         .expect("Windows SDK resource compiler");
 }

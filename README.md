@@ -1,5 +1,17 @@
 # Inkdown
 
+## Inkdown 2.0 · Windows x64
+
+Inkdown 2.0 使用 Rust 原生界面。[下载正式安装包](https://github.com/IoT-Joker/inkdown/releases/download/v2.0.0/Inkdown-Setup-2.0.0.exe) · [发布页与校验值](https://github.com/IoT-Joker/inkdown/releases/latest) · [使用说明](rust/README.md) · [功能对照](rust/MAP.md)
+
+1.x 已安装用户请先保存文档。在「帮助 → 检查更新」中下载并安装，退出其他 Inkdown 窗口。安装器沿用原目录和打开方式，首次启动会迁移兼容设置、最近文档、标签及阅读位置。原版未保存的草稿不会自动导入。使用过测试版时，保留测试版偏好并合并历史记录。
+
+源码入口为 [rust](rust/)。在 Windows 上执行 `rust\build.cmd` 构建，双击「启动 Inkdown Rust.bat」打开原生版。发布构建与升级验证见 [构建与验证](rust/README.md#构建与验证)。
+
+## 1.x Electron 版开发资料
+
+以下记录保留供旧版维护和迁移对照。需要启动旧版开发环境时使用原有「启动 Inkdown.bat」或运行 `node scripts/start.js`。
+
 一个面向技术文档的桌面 Markdown 阅读与编辑工具：阅读模式、源码编辑与导出预览。
 
 - **阅读模式**：渲染完整文档，支持选字、复制、链接跳转，避免误输入；可使用单页或相邻双页阅读。需要修改时可点「编辑」直接修改正文，也可切换到源码预览或源码。

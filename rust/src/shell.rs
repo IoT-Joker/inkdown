@@ -6,7 +6,8 @@ use std::io;
 use windows_sys::Win32::System::Registry::*;
 
 const PATH: &str = r"Software\Classes\.md\ShellNew";
-const OWNER: &str = "InkdownRustCreated";
+const OWNER: &str = "InkdownCreated";
+const BETA_OWNER: &str = "InkdownRustCreated";
 const METHODS: [&str; 4] = ["NullFile", "FileName", "Command", "Data"];
 
 struct Key(HKEY);
@@ -99,7 +100,8 @@ impl Key {
     }
     fn owned(&self) -> io::Result<bool> {
         Ok(
-            self.data(OWNER)? == Some((REG_DWORD, 1u32.to_le_bytes().to_vec()))
+            (self.data(OWNER)? == Some((REG_DWORD, 1u32.to_le_bytes().to_vec()))
+                || self.data(BETA_OWNER)? == Some((REG_DWORD, 1u32.to_le_bytes().to_vec())))
                 && self.data("NullFile")? == Some((REG_SZ, vec![0, 0])),
         )
     }
@@ -218,7 +220,7 @@ fn update(enable: bool) -> io::Result<()> {
     match (status()?, enable) {
         (Status::Off, true) => {
             let k = Key::edit(true)?;
-            if k.contains_method()? || k.data(OWNER)?.is_some() {
+            if k.contains_method()? || k.data(OWNER)?.is_some() || k.data(BETA_OWNER)?.is_some() {
                 return Err(io::Error::other("设置已发生变化"));
             }
             k.put(OWNER, REG_DWORD, &1u32.to_le_bytes())?;
@@ -230,10 +232,14 @@ fn update(enable: bool) -> io::Result<()> {
         (Status::On, false) => {
             let k = Key::edit(false)?;
             if !k.owned()? {
-                return Err(io::Error::other("该设置不属于 Inkdown Rust"));
+                return Err(io::Error::other("该设置不属于 Inkdown"));
             }
             k.remove("NullFile")?;
-            k.remove(OWNER)?;
+            for owner in [OWNER, BETA_OWNER] {
+                if k.data(owner)? == Some((REG_DWORD, 1u32.to_le_bytes().to_vec())) {
+                    k.remove(owner)?;
+                }
+            }
         }
         _ => return Err(io::Error::other("请重新检查当前文件关联")),
     }
@@ -253,8 +259,8 @@ pub fn configure(owner: HWND, en: bool) {
     };
     let msg = match state {
         Status::On => tr(
-            "从资源管理器的「新建」菜单中移除 Inkdown Rust 创建的 Markdown 项？",
-            "Remove the Markdown entry created by Inkdown Rust from Explorer’s New menu?",
+            "从资源管理器的「新建」菜单中移除 Inkdown 创建的 Markdown 项？",
+            "Remove the Markdown entry created by Inkdown from Explorer’s New menu?",
         ),
         Status::Off => tr(
             "在资源管理器的「新建」菜单中添加 Markdown 文档？\n\n仅对当前用户生效，保留默认打开程序。",

@@ -4,16 +4,36 @@ use super::*;
 use serde_json::{Value, json};
 use std::{fs, io};
 
-pub const MAX_RECENT: usize = 12;
+// Both the Electron client and the 2.0 preview keep 12 entries.
+pub const MAX_RECENT: usize = 24;
+pub(super) const LEGACY_IMPORTED: &str = "legacyImportedV2";
 #[derive(Default)]
 pub struct Changes {
     pub baseline: Value,
     pub queued: Option<Instant>,
     pub refresh: bool,
     pub opened: Vec<PathBuf>,
+    // Some(empty) still records a successful import. These entries are older
+    // than Rust history, never user opens to promote on a later save.
+    pub legacy_recent: Option<Vec<PathBuf>>,
     pub removed: Vec<PathBuf>,
     pub clear: bool,
     pub moved: Vec<(PathBuf, PathBuf)>,
+}
+
+pub(super) fn read_preferences(path: &Path) -> io::Result<Value> {
+    let data = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e),
+    };
+    if !data.is_object() || (!data["options"].is_object() && !data["options"].is_null()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "preferences.json",
+        ));
+    }
+    Ok(data)
 }
 
 pub fn recent_list(data: &Value) -> Vec<PathBuf> {
@@ -48,6 +68,17 @@ impl Changes {
         } else {
             recent_list(stored)
         };
+        // Recheck under the same lock as the atomic settings write. Never
+        // replay a stale import over a newer window's clear/forget operation.
+        if primary
+            && let Some(legacy) = &self.legacy_recent
+            && stored[LEGACY_IMPORTED] != true
+        {
+            if !self.clear {
+                upgrade::append_paths(&mut recent, legacy, MAX_RECENT);
+            }
+            stored[LEGACY_IMPORTED] = json!(true);
+        }
         recent.retain(|v| !self.removed.contains(v));
         for (from, to) in &self.moved {
             for p in &mut recent {
@@ -177,17 +208,7 @@ impl App {
                 }
             }
         }
-        let mut data = match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
-            Err(e) => return Err(e),
-        };
-        if !data.is_object() || (!data["options"].is_object() && !data["options"].is_null()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "preferences.json",
-            ));
-        }
+        let mut data = read_preferences(path)?;
         let recent = self
             .changes
             .merge(&mut data, &local, !self.history.secondary);
@@ -218,5 +239,80 @@ impl App {
                 self.prefs.tr("设置保存失败", "Could not save preferences")
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_recent_is_appended_once_and_a_later_clear_survives_stale_windows() {
+        let mut stored = json!({"recent":["D:/beta.md","D:/x.md"],
+            "options":{"auto_check":false},"unrelated":42});
+        let local = json!({"options":{"auto_check":false},"session":[]});
+        let pending = Changes {
+            legacy_recent: Some(vec![
+                PathBuf::from(r"\\?\d:\X.MD"),
+                PathBuf::from(r"\\?\D:\old.md"),
+            ]),
+            ..Changes::default()
+        };
+        pending.merge(&mut stored, &local, true);
+        assert_eq!(
+            stored["recent"],
+            json!(["D:/beta.md", "D:/x.md", r"\\?\D:\old.md"])
+        );
+        assert_eq!(stored["legacyImportedV2"], true);
+        assert_eq!(stored["unrelated"], 42);
+        let clear = Changes {
+            clear: true,
+            ..Changes::default()
+        };
+        clear.merge(&mut stored, &local, false);
+        assert!(pending.merge(&mut stored, &local, true).is_empty());
+        assert_eq!(stored["recent"], json!([]));
+        assert_eq!(stored["legacyImportedV2"], true);
+    }
+
+    #[test]
+    fn clearing_or_forgetting_before_the_first_flush_wins_over_import() {
+        let mut stored = json!({"recent":["D:/beta.md"]});
+        let local = json!({"options":{}});
+        let mut pending = Changes {
+            legacy_recent: Some(vec!["D:/old.md".into()]),
+            removed: vec!["D:/old.md".into()],
+            ..Changes::default()
+        };
+        assert_eq!(
+            pending.merge(&mut stored, &local, true),
+            [PathBuf::from("D:/beta.md")]
+        );
+        let mut stored = json!({"recent":["D:/beta.md"]});
+        pending.clear = true;
+        pending.removed.clear();
+        pending.opened.push("D:/new.md".into());
+        assert_eq!(
+            pending.merge(&mut stored, &local, true),
+            [PathBuf::from("D:/new.md")]
+        );
+        assert_eq!(stored["legacyImportedV2"], true);
+    }
+
+    #[test]
+    fn beta_recent_has_priority_at_capacity() {
+        let beta: Vec<_> = (0..MAX_RECENT)
+            .map(|i| PathBuf::from(format!("D:/{i}.md")))
+            .collect();
+        let mut stored = json!({"recent":beta});
+        let pending = Changes {
+            legacy_recent: Some(vec!["D:/old.md".into()]),
+            ..Changes::default()
+        };
+        assert_eq!(
+            pending.merge(&mut stored, &json!({"options":{}}), true),
+            beta
+        );
+        assert_eq!(stored["legacyImportedV2"], true);
     }
 }

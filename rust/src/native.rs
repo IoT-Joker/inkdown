@@ -172,7 +172,7 @@ pub fn choose_file(
     Some(OsString::from_wide(&buf[..buf.iter().position(|&c| c == 0)?]).into())
 }
 pub fn alert(h: HWND, t: &str, flags: u32) -> i32 {
-    unsafe { MessageBoxW(h, wide(t).as_ptr(), wide("Inkdown Rust").as_ptr(), flags) }
+    unsafe { MessageBoxW(h, wide(t).as_ptr(), wide("Inkdown").as_ptr(), flags) }
 }
 pub fn control(parent: HWND, class: &str, style: u32) -> HWND {
     unsafe {

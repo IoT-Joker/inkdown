@@ -453,12 +453,7 @@ impl App {
     }
     fn about(&self) {
         let tr = |a, b| self.prefs.tr(a, b);
-        let f = Form::new(
-            self.hwnd,
-            tr("关于 Inkdown Rust", "About Inkdown Rust"),
-            466,
-            215,
-        );
+        let f = Form::new(self.hwnd, tr("关于 Inkdown", "About Inkdown"), 466, 215);
         let icon = f.child(10, "STATIC", "", 3 | 0x200, [20, 18, 50, 50]);
         unsafe {
             send(
@@ -468,7 +463,7 @@ impl App {
                 0,
             );
         }
-        let name = format!("Inkdown Rust    {}", env!("CARGO_PKG_VERSION"));
+        let name = format!("Inkdown    {}", env!("CARGO_PKG_VERSION"));
         let profile = if cfg!(debug_assertions) {
             "Debug"
         } else {

@@ -1,8 +1,14 @@
 //! One-time import of Inkdown 1.x localStorage. Never open the old profile
 //! with a database writer. Recovery, log replay and compaction all run in RAM.
 use super::{
-    App, book::Paper, commands, native::alert, preferences::Prefs, session::Relative,
-    settings::MAX_RECENT, workspace,
+    App,
+    book::Paper,
+    commands,
+    native::alert,
+    preferences::Prefs,
+    session::Relative,
+    settings::{self, MAX_RECENT},
+    workspace,
 };
 use rusty_leveldb::{DB, in_memory};
 use serde_json::Value;
@@ -15,6 +21,7 @@ use std::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDOK, MB_ICONINFORMATION};
 
 const MAX_DATABASE: u64 = 32 * 1024 * 1024;
+const MAX_SESSION: usize = 1024;
 
 fn snapshot(source: &Path) -> Option<DB> {
     let mut options = in_memory();
@@ -100,7 +107,22 @@ fn path(input: &str) -> Option<PathBuf> {
 }
 
 fn key(p: &Path) -> String {
-    workspace::display(p).to_lowercase()
+    workspace::display(p).replace('/', "\\").to_lowercase()
+}
+
+pub(super) fn append_paths(current: &mut Vec<PathBuf>, legacy: &[PathBuf], limit: usize) {
+    let available = limit.saturating_sub(current.len());
+    if available == 0 {
+        return;
+    }
+    let mut seen: HashSet<_> = current.iter().map(|p| key(p)).collect();
+    current.extend(
+        legacy
+            .iter()
+            .filter(|p| seen.insert(key(p)))
+            .take(available)
+            .cloned(),
+    );
 }
 
 fn paths(data: &Value, limit: usize) -> Vec<PathBuf> {
@@ -120,6 +142,7 @@ struct Previous {
     files: Vec<PathBuf>,
     selected: Option<PathBuf>,
     settings: Value,
+    english: Option<bool>,
     shortcuts: Value,
     paper: Option<Paper>,
     theme: Option<String>,
@@ -127,26 +150,26 @@ struct Previous {
     positions: Value,
 }
 
-fn read(root: &Path) -> Option<Previous> {
-    let mut db = snapshot(&root.join("Local Storage").join("leveldb"))?;
-    let session = json(&mut db, "session");
-    let files = paths(&session["files"], 1024);
+fn from_db(db: &mut DB) -> Previous {
+    let session = json(db, "session");
+    let files = paths(&session["files"], MAX_SESSION);
     let active = session["activeFile"]
         .as_str()
         .and_then(path)
         .map(|p| key(&p));
     let selected = files.iter().find(|p| Some(key(p)) == active).cloned();
-    Some(Previous {
-        recent: paths(&json(&mut db, "recent"), MAX_RECENT),
+    Previous {
+        recent: paths(&json(db, "recent"), MAX_RECENT),
         files,
         selected,
-        settings: json(&mut db, "settings"),
-        shortcuts: json(&mut db, "shortcuts"),
-        paper: export_paper(&json(&mut db, "export-options-v1")),
-        theme: value(&mut db, "theme"),
-        zoom: value(&mut db, "zoom").and_then(|v| v.parse::<f64>().ok()),
-        positions: json(&mut db, "reading-positions-v1"),
-    })
+        settings: json(db, "settings"),
+        english: None,
+        shortcuts: json(db, "shortcuts"),
+        paper: export_paper(&json(db, "export-options-v1")),
+        theme: value(db, "theme"),
+        zoom: value(db, "zoom").and_then(|v| v.parse::<f64>().ok()),
+        positions: json(db, "reading-positions-v1"),
+    }
 }
 
 fn export_paper(value: &Value) -> Option<Paper> {
@@ -236,6 +259,16 @@ fn import_keys(raw: &Value, prefs: &mut Prefs) -> usize {
 impl Previous {
     fn preferences(&self, p: &mut Prefs) {
         let s = &self.settings;
+        if let Some(english) = self.english {
+            p.english = english;
+        }
+        // Only migrate explicitly stored booleans. Missing keys keep native defaults.
+        if let Some(enabled) = s["autoSave"].as_bool() {
+            p.auto_save = enabled;
+        }
+        if let Some(delay) = s["autoSaveDelay"].as_u64() {
+            p.save_ms = delay;
+        }
         if let Some(i) = ["light", "dark", "github", "newsprint", "night"]
             .iter()
             .position(|t| Some(*t) == self.theme.as_deref())
@@ -267,6 +300,11 @@ impl Previous {
             }
         }
         for (name, dest) in [
+            // autoCheck is a Muya engine option, unrelated to app updates.
+            ("autoCheckUpdate", &mut p.auto_check),
+            ("preferLooseListItem", &mut p.loose),
+            ("spellcheckEnabled", &mut p.spelling),
+            ("disableHtml", &mut p.raw_html),
             ("openInReadingMode", &mut p.read),
             ("splitSyncScroll", &mut p.sync),
             ("orbEnabled", &mut p.orb),
@@ -287,6 +325,12 @@ impl Previous {
                 *dest = v;
             }
         }
+        if let Some(hide) = s["hideQuickInsertHint"].as_bool() {
+            p.quick_hint = !hide;
+        }
+        if let Some(hide) = s["hideLinkPopup"].as_bool() {
+            p.link_hint = !hide;
+        }
         if let Some(n) = s["tabSize"].as_u64() {
             p.tab = n as usize;
         }
@@ -302,20 +346,55 @@ impl Previous {
         p.validate();
     }
 
-    fn apply(self, app: &mut App) {
-        self.preferences(&mut app.prefs);
-        import_keys(&self.shortcuts, &mut app.prefs);
-        if let Some(paper) = self.paper {
+    fn apply(self, app: &mut App, stored: &Value) {
+        // App::from_settings has filled missing fields with today's defaults.
+        // Only keys actually saved by Rust (including false and {}) win.
+        let mut prefs = app.prefs.clone();
+        self.preferences(&mut prefs);
+        if let Some(options) = stored["options"].as_object() {
+            let mut merged = serde_json::json!(prefs);
+            for (name, value) in options {
+                merged[name] = value.clone();
+            }
+            let Ok(explicit) = serde_json::from_value::<Prefs>(merged) else {
+                return;
+            };
+            prefs = explicit;
+            prefs.validate();
+        } else if stored["dark"].is_boolean() {
+            // Early Rust builds only saved a top-level dark flag.
+            prefs.theme = app.prefs.theme;
+        }
+        if stored["options"].get("shortcuts").is_none() {
+            import_keys(&self.shortcuts, &mut prefs);
+        }
+        app.prefs = prefs;
+        if stored.get("paper").is_none()
+            && let Some(paper) = self.paper
+        {
             app.paper = paper;
         }
         app.dark = app.prefs.dark();
-        if let Some(scale) = self.zoom.filter(|v| v.is_finite() && *v > 0.0) {
+        if stored.get("zoom").is_none()
+            && let Some(scale) = self.zoom.filter(|v| v.is_finite() && *v > 0.0)
+        {
             app.zoom = ((scale * 100.0).round() as i32).clamp(60, 220);
         }
-        app.recent = self.recent;
-        app.changes.opened.clone_from(&app.recent);
-        app.history.files = self.files;
-        app.history.selected = self.selected;
+        append_paths(&mut app.recent, &self.recent, MAX_RECENT);
+        app.changes.legacy_recent = Some(self.recent);
+        if app.prefs.session {
+            if app.history.files.is_empty() {
+                app.history.selected = self.selected;
+            }
+            append_paths(&mut app.history.files, &self.files, MAX_SESSION);
+        }
+        // Persist through the normal locked merge, after recover_session has
+        // moved the startup paths into tabs and the deferred restore queue.
+        app.queue_preferences();
+        if !app.prefs.resume {
+            return;
+        }
+        let mut marked: HashSet<_> = app.history.marks.keys().map(|p| key(p)).collect();
         for pair in self
             .positions
             .as_array()
@@ -324,7 +403,8 @@ impl Previous {
             .rev()
             .take(100)
         {
-            if let Some(p) = pair[0].as_str().and_then(path)
+            if let Some(id) = pair[0].as_str().and_then(path).map(|p| key(&p))
+                && !marked.contains(&id)
                 && let Ok(place) = serde_json::from_value::<Relative>(pair[1].clone())
                 && let Some(mark) = place.into_mark()
                 && let Some(document) = app
@@ -332,40 +412,57 @@ impl Previous {
                     .files
                     .iter()
                     .chain(&app.recent)
-                    .find(|v| key(v) == key(&p))
+                    .find(|v| key(v) == id)
             {
+                marked.insert(id);
                 app.history.marks.entry(document.clone()).or_insert(mark);
             }
         }
-        app.queue_preferences();
     }
 }
 
 pub fn first_run(app: &mut App) {
-    if app.history.secondary
-        || !app
-            .settings
-            .as_ref()
-            .is_some_and(|p| matches!(p.try_exists(), Ok(false)))
-    {
+    let Some(path) = app.settings.as_deref() else {
         return;
-    }
-    if let Some((root, old)) = previous_profile() {
-        if let Ok(raw) = fs::read(root.join("inkdown-locale.json"))
-            && let Ok(locale) = serde_json::from_slice::<Value>(&raw)
-        {
-            app.prefs.english = locale["locale"] == "en";
-        }
-        old.apply(app);
+    };
+    if let Ok(stored) = settings::read_preferences(path) {
+        import_once(app, &stored, previous_profile);
     }
 }
 
-fn previous_profile() -> Option<(PathBuf, Previous)> {
+fn import_once(app: &mut App, stored: &Value, load: impl FnOnce() -> Option<Previous>) {
+    if app.history.secondary
+        || stored[settings::LEGACY_IMPORTED] == true
+        || app.changes.legacy_recent.is_some()
+    {
+        return;
+    }
+    if let Some(old) = load() {
+        old.apply(app, stored);
+    }
+}
+
+fn previous_profile() -> Option<Previous> {
     let base = std::env::var_os("INKDOWN_RUST_HOME").or_else(|| std::env::var_os("APPDATA"))?;
-    let root = PathBuf::from(base).join("Inkdown");
+    read_profile(&PathBuf::from(base).join("Inkdown"))
+}
+fn read_profile(root: &Path) -> Option<Previous> {
     // A corrupt or unsupported old database must not prevent launching Inkdown.
-    let old = std::panic::catch_unwind(|| read(&root)).ok()??;
-    Some((root, old))
+    let mut old = std::panic::catch_unwind(|| {
+        let mut db = snapshot(&root.join("Local Storage").join("leveldb"))?;
+        Some(from_db(&mut db))
+    })
+    .ok()??;
+    if let Ok(raw) = fs::read(root.join("inkdown-locale.json"))
+        && let Ok(locale) = serde_json::from_slice::<Value>(&raw)
+    {
+        old.english = match locale["locale"].as_str() {
+            Some("en") => Some(true),
+            Some("zh-CN") => Some(false),
+            _ => None,
+        };
+    }
+    Some(old)
 }
 
 /// A previous Rust installation may already have migrated its history.
@@ -373,7 +470,7 @@ fn previous_profile() -> Option<(PathBuf, Previous)> {
 pub fn import_settings(app: &mut App) {
     use crate::form::{Event, Form};
     let tr = |zh: &'static str, en: &'static str| app.prefs.tr(zh, en);
-    let Some((_, old)) = previous_profile() else {
+    let Some(old) = previous_profile() else {
         alert(
             app.hwnd,
             tr(
@@ -556,15 +653,21 @@ mod tests {
     }
 
     #[test]
-    fn imports_reading_options_without_enabling_writes_or_updates() {
+    fn imports_saved_editor_and_app_update_options() {
         let old = Previous {
             theme: Some("night".into()),
             settings: json!({"fontSize":18, "lineHeight":1.72,"orbMenuOpacity":0.92,
                 "codeFontSize":300,"tabSize":2,"editorFontFamily":"微软雅黑",
-                "orbEnabled":true, "autoSave":true, "autoCheckUpdate":true}),
+                "orbEnabled":true, "autoSave":true, "autoSaveDelay":2300,
+                "preferLooseListItem":true, "spellcheckEnabled":true, "disableHtml":true,
+                "hideQuickInsertHint":true, "hideLinkPopup":true,
+                "autoCheck":false, "autoCheckUpdate":true}),
             ..Previous::default()
         };
-        let mut prefs = Prefs::default();
+        let mut prefs = Prefs {
+            auto_check: false,
+            ..Prefs::default()
+        };
         old.preferences(&mut prefs);
         assert_eq!(
             (
@@ -577,24 +680,224 @@ mod tests {
         );
         assert_eq!((prefs.tab, prefs.code_size), (2, 26));
         assert_eq!(prefs.face, "微软雅黑");
-        assert!(prefs.session && prefs.orb && !prefs.auto_save && !prefs.auto_check);
+        assert!(prefs.session && prefs.orb && prefs.auto_save && prefs.auto_check);
+        assert_eq!(prefs.save_ms, 2300);
+        assert!(prefs.loose && prefs.spelling && prefs.raw_html);
+        assert!(!prefs.quick_hint && !prefs.link_hint);
     }
 
     #[test]
-    #[ignore = "use an explicitly supplied legacy profile for a read-only compatibility check"]
+    fn engine_auto_check_and_invalid_values_never_change_the_app_switch() {
+        for (initial, settings, expected) in [
+            (
+                true,
+                json!({"autoCheck":true, "autoCheckUpdate":false}),
+                false,
+            ),
+            (true, json!({"autoCheck":false}), true),
+            (false, json!({"autoCheck":true}), false),
+            (true, json!({"autoCheckUpdate":"false"}), true),
+        ] {
+            let mut prefs = Prefs {
+                auto_check: initial,
+                ..Prefs::default()
+            };
+            Previous {
+                settings,
+                ..Previous::default()
+            }
+            .preferences(&mut prefs);
+            assert_eq!(prefs.auto_check, expected);
+        }
+    }
+
+    #[test]
+    fn two_full_histories_remain_reachable_and_unique() {
+        let mut app = App {
+            recent: (0..12)
+                .map(|n| path(&format!("D:/recent-{n}.md")).unwrap())
+                .collect(),
+            ..Default::default()
+        };
+        let legacy = Previous {
+            recent: (12..24)
+                .map(|n| path(&format!("D:/recent-{n}.md")).unwrap())
+                .collect(),
+            ..Default::default()
+        };
+        import_once(&mut app, &json!({}), || Some(legacy));
+        assert_eq!(app.recent.len(), 24);
+        assert!(app.recent[23].ends_with("recent-23.md"));
+        assert!(!app.prefs.auto_save);
+    }
+    #[test]
+    #[ignore = "read-only legacy profile inspection"]
     fn inspect_legacy_profile() {
-        let path = std::env::var_os("INKDOWN_QA_LEGACY").expect("missing QA path");
-        let data = read(Path::new(&path)).expect("legacy database");
-        println!(
-            "recent={} tabs={} selected={} settings={} marks={} theme={} zoom={}",
-            data.recent.len(),
-            data.files.len(),
-            data.selected.is_some(),
-            data.settings.is_object(),
-            data.positions.as_array().map_or(0, Vec::len),
-            data.theme.is_some(),
-            data.zoom.is_some()
+        let root =
+            PathBuf::from(std::env::var_os("INKDOWN_QA_LEGACY").expect("set INKDOWN_QA_LEGACY"));
+        let old = read_profile(&root).expect("readable Chromium local storage");
+        let counts = (old.recent.len(), old.files.len(), old.selected.is_some());
+        let mut app = App::default();
+        import_once(&mut app, &json!({}), || Some(old));
+        assert_eq!(
+            (
+                app.recent.len(),
+                app.history.files.len(),
+                app.history.selected.is_some()
+            ),
+            counts
         );
-        assert!(!data.recent.is_empty() || !data.files.is_empty() || data.settings.is_object());
+        eprintln!(
+            "restored recent={}, tabs={}, selected={}, marks={}",
+            counts.0,
+            counts.1,
+            counts.2,
+            app.history.marks.len()
+        );
+        assert!(counts.0 > 0 || counts.1 > 0);
+    }
+    #[test]
+    fn electron_16_storage_restores_the_active_tab_and_reading_position() {
+        // Synthetic Chromium file:// origin. Never resolve an actual profile or document.
+        let mut db = DB::open("fixture", in_memory()).unwrap();
+        for (name, data) in [
+            ("recent", json!(["D:/新建.md", "D:/other.txt"])),
+            (
+                "session",
+                json!({"files":["D:/other.txt","D:/新建.md","d:/OTHER.txt"],
+                               "activeFile":"d:/新建.MD"}),
+            ),
+            (
+                "settings",
+                json!({"autoCheckUpdate":false,"autoCheck":true,"autoSave":false}),
+            ),
+            (
+                "reading-positions-v1",
+                json!([["d:/新建.md",
+                {"heading":"title","fraction":0.25,"progress":0.5}]]),
+            ),
+        ] {
+            let mut bytes = vec![0];
+            bytes.extend(data.to_string().encode_utf16().flat_map(u16::to_le_bytes));
+            db.put(format!("_file://\0\x01inkdown-{name}").as_bytes(), &bytes)
+                .unwrap();
+        }
+        db.put(b"_file://\0\x01inkdown-theme", b"\x01night")
+            .unwrap();
+        db.put(b"_file://\0\x01inkdown-zoom", b"\x011.2").unwrap();
+        let mut app = App::default();
+        app.prefs.auto_check = true;
+        import_once(&mut app, &json!({}), || Some(from_db(&mut db)));
+        assert_eq!((app.prefs.theme, app.zoom), (4, 120));
+        assert!(!app.prefs.auto_check && !app.prefs.auto_save);
+        assert_eq!(
+            app.recent,
+            [
+                PathBuf::from(r"\\?\D:\新建.md"),
+                PathBuf::from(r"\\?\D:\other.txt")
+            ]
+        );
+        assert_eq!(
+            app.history.files,
+            [app.recent[1].clone(), app.recent[0].clone()]
+        );
+        assert_eq!(app.history.selected.as_ref(), Some(&app.recent[0]));
+        let mark = &app.history.marks[&app.recent[0]];
+        assert_eq!(json!(mark)["relative"]["fraction"], 0.25);
+    }
+
+    #[test]
+    fn beta_keeps_explicit_preferences_recent_order_and_active_tab() {
+        let stored = json!({"options":{"auto_check":false,"auto_save":false,"theme":1,"font_size":19,
+                             "english":false,"shortcuts":{}}, "paper":{"size":2},"zoom":90,
+                             "recent":["D:/beta.md","D:/x.md"]});
+        let mut app = App {
+            prefs: serde_json::from_value(stored["options"].clone()).unwrap(),
+            recent: crate::settings::recent_list(&stored),
+            zoom: 90,
+            paper: Paper {
+                size: 2,
+                ..Paper::default()
+            },
+            ..App::default()
+        };
+        app.history.files = vec![PathBuf::from("D:/beta.md")];
+        app.history.selected = Some(app.history.files[0].clone());
+        app.history
+            .marks
+            .insert(app.history.files[0].clone(), Default::default());
+        import_once(&mut app, &stored, || {
+            Some(Previous {
+                settings: json!({"fontSize":15,"autoSave":true,"autoCheckUpdate":true,"tabSize":3}),
+                theme: Some("night".into()),
+                english: Some(true),
+                zoom: Some(1.5),
+                paper: Some(Paper::default()),
+                shortcuts: json!({"edit:find":"Ctrl+Alt+F"}),
+                recent: paths(&json!(["d:/X.MD", "D:/old.md"]), 12),
+                files: paths(&json!(["d:/BETA.md", "D:/old.md"]), 12),
+                selected: path("D:/old.md"),
+                positions: json!([["d:/beta.md",{"heading":null,"fraction":0.5,"progress":0.5}]]),
+            })
+        });
+        assert_eq!(
+            (app.prefs.theme, app.prefs.font_size, app.prefs.tab),
+            (1, 19, 3)
+        );
+        assert!(!app.prefs.auto_check && !app.prefs.auto_save && !app.prefs.english);
+        assert!(app.prefs.shortcuts.is_empty());
+        assert_eq!((app.zoom, app.paper.size), (90, 2));
+        assert_eq!(
+            app.recent,
+            [
+                PathBuf::from("D:/beta.md"),
+                PathBuf::from("D:/x.md"),
+                PathBuf::from(r"\\?\D:\old.md")
+            ]
+        );
+        assert_eq!(
+            app.history.files,
+            [app.recent[0].clone(), app.recent[2].clone()]
+        );
+        assert_eq!(app.history.selected.as_ref(), Some(&app.recent[0]));
+        assert_eq!(app.history.marks.len(), 1);
+        assert!(json!(app.history.marks.values().next().unwrap())["relative"].is_null());
+    }
+
+    #[test]
+    fn beta_without_update_key_inherits_opt_out_but_disabled_restore_stays_disabled() {
+        let stored = json!({"options":{"session":false,"resume":false,"auto_save":true}});
+        let mut app = App {
+            prefs: serde_json::from_value(stored["options"].clone()).unwrap(),
+            ..Default::default()
+        };
+        app.prefs.auto_check = true;
+        import_once(&mut app, &stored, || {
+            Some(Previous {
+                settings: json!({"autoCheckUpdate":false,"autoSave":false}),
+                recent: paths(&json!(["D:/old.md"]), 12),
+                files: paths(&json!(["D:/old.md"]), 12),
+                selected: path("D:/old.md"),
+                positions: json!([["d:/old.md",{"heading":null,"fraction":0.5,"progress":0.5}]]),
+                ..Previous::default()
+            })
+        });
+        assert!(app.prefs.auto_save && !app.prefs.auto_check);
+        assert_eq!(app.recent.len(), 1);
+        assert!(app.history.files.is_empty() && app.history.selected.is_none());
+        assert!(app.history.marks.is_empty());
+    }
+
+    #[test]
+    fn migrated_or_secondary_windows_never_probe_the_old_profile() {
+        let mut app = App::default();
+        import_once(
+            &mut app,
+            &json!({"legacyImportedV2":true,"recent":[]}),
+            || unreachable!(),
+        );
+        app.history.secondary = true;
+        import_once(&mut app, &json!({}), || unreachable!());
+        assert!(app.changes.legacy_recent.is_none());
     }
 }

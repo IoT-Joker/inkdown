@@ -95,7 +95,7 @@ public static string Text(IntPtr h) {var s=new StringBuilder(600000);SendMessage
 public static int send(IntPtr h,int m,int w,int l){return (int)SendMessageW(h,(uint)m,(IntPtr)w,(IntPtr)l);}
 }
 '@
-$exe=(Resolve-Path -LiteralPath (Join-Path $repo '.\rust\dist\Inkdown-Rust.exe')).Path
+$exe=(Resolve-Path -LiteralPath (Join-Path $repo '.\rust\dist\Inkdown.exe')).Path
 $sample=(Resolve-Path -LiteralPath (Join-Path $repo 'examples\comprehensive-test.md')).Path
 $demo=(Resolve-Path -LiteralPath (Join-Path $repo 'examples\demo.md')).Path
 

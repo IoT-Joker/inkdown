@@ -188,7 +188,7 @@ pub fn write(layout: &Layout, title: &str) -> Result<Vec<u8>, String> {
         .collect();
     pdf.document_info(info)
         .title(TextStr(title))
-        .creator(TextStr("Inkdown Rust"));
+        .creator(TextStr("Inkdown"));
     if headings.is_empty() {
         pdf.catalog(catalog).pages(tree);
     } else {

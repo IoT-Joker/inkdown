@@ -212,7 +212,7 @@ impl App {
                 )
             })
             .unwrap_or_default();
-        let title = format!("{title}Inkdown Rust");
+        let title = format!("{title}Inkdown");
         if text(self.hwnd) != title {
             set_text(self.hwnd, &title);
         }
@@ -1230,12 +1230,13 @@ unsafe extern "system" fn window_proc(h: HWND, m: u32, w: usize, l: isize) -> is
 fn main() {
     let mut args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let secondary = args.iter().any(|s| s == "--new-window");
-    args.retain(|s| s != "--new-window");
+    args.retain(|s| s != "--new-window" && s != "--updated" && s != "--force-run");
     let files: Vec<_> = args.into_iter().map(PathBuf::from).collect();
     let Some(instance) = instance::Instance::acquire(&files, secondary) else {
         return;
     };
     unsafe {
+        SetCurrentProcessExplicitAppUserModelID(wide("com.iotjoker.inkdown").as_ptr());
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     // A detached window owns an independent UI thread. Closing the primary
@@ -1279,7 +1280,7 @@ fn run_window(
         let h = CreateWindowExW(
             0,
             name.as_ptr(),
-            wide("Inkdown Rust").as_ptr(),
+            wide("Inkdown").as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

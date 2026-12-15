@@ -10,8 +10,8 @@ set "TEMP=%CD%\target\tmp"
 set "TMP=%TEMP%"
 cargo build --locked --release || goto failed
 if not exist "dist" mkdir "dist"
-copy /y /b "target\release\inkdown.exe" "dist\Inkdown-Rust.exe" >nul || goto failed
-echo Built: %CD%\dist\Inkdown-Rust.exe
+copy /y /b "target\release\inkdown.exe" "dist\Inkdown.exe" >nul || goto failed
+echo Built: %CD%\dist\Inkdown.exe
 popd
 exit /b 0
 :failed

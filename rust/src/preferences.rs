@@ -85,7 +85,7 @@ impl Default for Prefs {
             super_sub: false,
             highlights: true,
             spelling: false,
-            auto_check: false,
+            auto_check: true,
             online_images: false,
             footnotes: true,
             math_blocks: true,
@@ -326,10 +326,7 @@ impl Prefs {
         }
         f.check(
             30,
-            tr(
-                "启动时检查 Rust 版更新",
-                "Check for Rust updates at startup",
-            ),
+            tr("启动时检查应用更新", "Check for updates at startup"),
             self.auto_check,
             [20, 212, 468, 28],
         );
