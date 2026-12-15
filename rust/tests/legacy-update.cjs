@@ -6,18 +6,15 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const http = require('node:http')
-const https = require('node:https')
+const { spawnSync } = require('node:child_process')
 const { once } = require('node:events')
 const { join } = require('node:path')
 const { NsisUpdater } = require('electron-updater')
-const { ElectronHttpExecutor } = require('electron-updater/out/electronHttpExecutor')
+const { ElectronHttpExecutor, getNetSession } = require('electron-updater/out/electronHttpExecutor')
 const { GitHubProvider } = require('electron-updater/out/providers/GitHubProvider')
 
-const live = process.argv[2] === '--live'
-// Only the optional live test may use an explicitly supplied proxy (Node 24+).
-const releaseAgent = live && process.env.INKDOWN_QA_HTTPS_PROXY
-  ? new https.Agent({ proxyEnv: { HTTPS_PROXY: process.env.INKDOWN_QA_HTTPS_PROXY }, keepAlive: false })
-  : false
+const electron = process.versions.electron ? require('electron').app : null
+const live = process.argv.includes('--live')
 const version = '2.0.0'
 const tag = `v${version}`
 const setup = `Inkdown-Setup-${version}.exe`
@@ -26,6 +23,7 @@ const feed = { provider: 'github', owner: 'IoT-Joker', repo: 'inkdown', updaterC
 const base = `/${feed.owner}/${feed.repo}/releases`
 const atom = `${base}.atom`
 const latest = `${base}/latest`
+const releaseTag = `${base}/tag/${tag}`
 const manifest = `${base}/download/${tag}/latest.yml`
 const asset = `${base}/download/${tag}/${setup}`
 const loopback = '127.0.0.1'
@@ -36,6 +34,8 @@ const server = http.createServer((req, res) => {
     case atom:
       return res.end(`<feed><entry><title>Inkdown ${tag}</title><link href="https://github.com${base}/tag/${tag}"/><content/></entry></feed>`)
     case latest:
+      return res.writeHead(302, { Location: `https://github.com${releaseTag}` }).end()
+    case releaseTag:
       return res.end(JSON.stringify({ tag_name: tag, draft: false, prerelease: false }))
     case manifest:
     case asset:
@@ -46,39 +46,29 @@ const server = http.createServer((req, res) => {
   }
 })
 
-// Keep the updater's own request, download and SHA-512 pipeline. Replace only
-// Electron net, with no cookies, credentials or app session.
-class NodeExecutor extends ElectronHttpExecutor {
+// Local test only. Keep the updater's GitHub parsing, redirects and hash checks.
+class LocalExecutor extends ElectronHttpExecutor {
   createRequest({ protocol, hostname, port, path, headers }, receive) {
-    assert(protocol === 'https:' && !port, 'Unexpected update protocol or port')
-    if (hostname === 'github.com') {
-      assert([atom, latest, manifest, asset].includes(path), `Expected GitHub stable ${tag}, got ${path}`)
-    } else {
-      assert(live && ['release-assets.githubusercontent.com', 'objects.githubusercontent.com'].includes(hostname),
-        'Unexpected update origin')
-    }
-    const options = { path, headers, agent: releaseAgent }
-    if (!live) return http.request({ ...options, hostname: loopback, port: server.address().port }, receive)
-    const request = https.request({ ...options, hostname, rejectUnauthorized: true }, response => {
-      const location = response.headers.location
-      if (location) {
-        response.resume()
-        // Permit one signed asset redirect. The updater follows it using createRequest again.
-        if (hostname !== 'github.com' || ![manifest, asset].includes(path) ||
-            !/^https:\/\/(release-assets|objects)\.githubusercontent\.com\//.test(location)) {
-          return request.destroy(new Error('Unexpected GitHub redirect'))
-        }
-      }
-      receive(response)
-    })
-    return request
+    assert(protocol === 'https:' && !port && hostname === 'github.com')
+    assert([atom, latest, releaseTag, manifest, asset].includes(path))
+    return http.request({ path, headers, agent: false, hostname: loopback, port: server.address().port }, receive)
   }
+}
 
-  async request(options, token) {
-    const raw = await super.request(options, token)
-    if (options.path === manifest) JSON.parse(raw) // Must also be valid for the Rust JSON reader.
-    return raw
-  }
+// Use Electron's real transport and system network configuration in live tests.
+async function runLive() {
+  await electron.whenReady()
+  const dir = electron.getPath('userData')
+  assert.equal(dir, process.env.INKDOWN_QA_DIR)
+  getNetSession().webRequest.onBeforeRequest(({ url }, next) => {
+    const { protocol, hostname, port, pathname } = new URL(url)
+    const allowed = hostname === 'github.com'
+      ? [atom, latest, releaseTag, manifest, asset].includes(pathname)
+      : ['release-assets.githubusercontent.com', 'objects.githubusercontent.com'].includes(hostname)
+    next({ cancel: protocol !== 'https:' || !!port || !allowed })
+  })
+  const result = await verify(dir)
+  fs.writeFileSync(join(dir, 'verified.txt'), result)
 }
 
 async function verify(dir) {
@@ -89,7 +79,7 @@ async function verify(dir) {
     version: '1.6.0', name: 'Inkdown', isPackaged: true, whenReady: async () => {},
     appUpdateConfigPath, userDataPath: dir, baseCachePath: dir, onQuit: forbidden, quit: forbidden
   })
-  updater.httpExecutor = new NodeExecutor()
+  updater.httpExecutor = live ? new ElectronHttpExecutor() : new LocalExecutor()
   updater.logger = null
   updater.allowPrerelease = false
   updater.autoDownload = false
@@ -136,10 +126,21 @@ async function main() {
   fs.mkdirSync(parent, { recursive: true })
   const dir = fs.mkdtempSync(join(parent, 'inkdown-legacy-'))
   try {
-    if (!live) {
-      server.listen(0, loopback)
-      await once(server, 'listening')
+    if (live) {
+      const env = { ...process.env, INKDOWN_QA_DIR: dir, APPDATA: dir, LOCALAPPDATA: dir, TEMP: dir, TMP: dir }
+      delete env.ELECTRON_RUN_AS_NODE
+      const child = spawnSync(require('electron'), [__filename, '--live', `--user-data-dir=${dir}`], {
+        env, timeout: 120000, windowsHide: true, encoding: 'utf8'
+      })
+      if (child.error) throw child.error
+      if (child.status !== 0) {
+        const message = child.stderr.split('\n').find(line => line.startsWith('FAIL'))
+        throw new Error(message || `Electron update probe exited with ${child.status}`)
+      }
+      return fs.readFileSync(join(dir, 'verified.txt'), 'utf8')
     }
+    server.listen(0, loopback)
+    await once(server, 'listening')
     return await verify(dir)
   } finally {
     if (server.listening) server.close()
@@ -148,7 +149,15 @@ async function main() {
   }
 }
 
-main().then(summary => console.log(`PASS [${live ? 'live' : 'local'}] ${summary}`)).catch(error => {
+function fail(error) {
   console.error(`FAIL [${live ? 'live' : 'local'}]`, error.code || '', error.message.split('\n')[0].split('?')[0])
+  if (electron) electron.exit(1)
   process.exitCode = 1
-})
+}
+
+if (electron) {
+  assert(live && process.env.INKDOWN_QA_DIR)
+  runLive().then(() => electron.exit(0)).catch(fail)
+} else {
+  main().then(summary => console.log(`PASS [${live ? 'live' : 'local'}] ${summary}`)).catch(fail)
+}

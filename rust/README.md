@@ -1,12 +1,14 @@
 # Inkdown 2.0.0
 
-Windows x64 原生测试版。窗口、文档管理、Markdown 处理、图表与导出逻辑使用 Rust 编写。界面使用系统自带的 Win32、GDI 和 RichEdit。运行时无需 Electron、WebView、Node.js、Java 或 Rust 工具链。
+Windows x64 原生正式版。窗口、文档管理、Markdown 处理、图表与导出逻辑使用 Rust 编写。界面使用系统自带的 Win32、GDI 和 RichEdit。运行时无需 Electron、WebView、Node.js、Java 或 Rust 工具链。
 
-## 直接试用
+## 安装与启动
 
 原版用户请保存正在编辑的文档，在“帮助 → 检查更新”中下载 2.0.0，然后选择安装并退出其他 Inkdown 窗口。升级沿用注册的安装目录、开始菜单和桌面入口，文件管理器仍可使用原来的打开方式。安装程序不会清空目录，也不主动卸载原版，旧版运行库可能留在安装目录中。
 
 手动安装请到 [GitHub 正式发布页](https://github.com/IoT-Joker/inkdown/releases/tag/v2.0.0) 下载 `Inkdown-Setup-2.0.0.exe`。曾使用 beta.1 的用户也可运行同内容的 `Inkdown-Rust-Setup-2.0.0.exe`，安装后从 Inkdown 启动。原测试版的独立快捷方式仍指向测试版。安装包和程序尚未签名，可用 `Get-FileHash` 比对发布页提供的 SHA256SUMS.txt。
+
+日常使用请从开始菜单、桌面快捷方式或已关联的 Markdown 文件启动，直接运行 `Inkdown.exe`，无需运行批处理脚本。首次运行从网上下载的未签名安装包时，Windows 可能提示未知发布者。
 
 免安装可单独运行 `Inkdown-2.0.0.exe`。源码开发使用 `rust\build.cmd` 构建，直接运行 `rust\dist\Inkdown.exe`。项目根目录的 [启动 Inkdown Rust.bat](../启动%20Inkdown%20Rust.bat) 仅在没有 EXE 时构建。
 
@@ -86,6 +88,9 @@ cargo test --release --locked native_performance -- --ignored --nocapture
 .\package.ps1
 .\tests\setup-smoke.ps1 -CheckRegistry
 node .\tests\legacy-update.cjs
+# 正式发布后验证 GitHub 的实际下载。两项测试都不执行安装。
+node .\tests\legacy-update.cjs --live
+cargo test --release --locked production_feed -- --ignored --nocapture
 ```
 
 `package.ps1` 在上级项目的 `release\Inkdown-版本号` 生成安装包、兼容测试版的同内容副本、便携版、`latest.yml` 和 `SHA256SUMS.txt`。`build.cmd` 生成 `dist\Inkdown.exe`，重建前请先退出使用这份 EXE 的窗口。性能测试用内存文档和隐藏原生控件，不包括磁盘读取或显示器实际绘制。冒烟测试用独立测试目录验证 EXE 与编译产物一致、窗口复用、标签移出及正常退出，测试前后校验示例文件哈希。
