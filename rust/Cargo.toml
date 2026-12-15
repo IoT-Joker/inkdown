@@ -1,0 +1,42 @@
+[package]
+name = "inkdown"
+version = "2.0.0-beta.1"
+edition = "2024"
+description = "Inkdown for Windows — native Rust Markdown reader and editor"
+
+[dependencies]
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader",
+    "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell",
+    "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dwm", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps", "Win32_System_DataExchange", "Win32_System_Memory",
+    "Win32_System_SystemInformation", "Win32_UI_Shell_Common", "Win32_System_Registry",
+    "Win32_Networking_WinHttp", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading"
+] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico"] }
+percent-encoding = "2"
+semver = "1"
+serde_json = "1"
+rusty-leveldb = { version = "4.0.2", default-features = false }
+serde = { version = "1", features = ["derive"] }
+regex = "1"
+encoding_rs = "0.8"
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+pumlsvg = "0.1"
+latex-rust = "3.0"
+resvg = { version = "0.51", default-features = false, features = ["fontdb"] }
+base64 = "0.22"
+pdf-writer = "0.16"
+subsetter = "0.2"
+ttf-parser = "0.25"
+miniz_oxide = "0.8"
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+
+
+[profile.release]
+strip = true
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
