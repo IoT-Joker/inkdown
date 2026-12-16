@@ -386,16 +386,17 @@ impl App {
         let tr = |cn, en| self.prefs.tr(cn, en);
         if view && let Some((_, _, link)) = t.page.link_at(cp) {
             let link = link.clone();
-            match context(
-                self.hwnd,
-                p,
-                &[
-                    (1, tr("打开链接", "Open link"), true),
-                    (2, tr("复制链接地址", "Copy address"), true),
-                    (3, tr("复制选中文字", "Copy text"), b > a),
-                    (4, tr("编辑链接…", "Edit link…"), editable && span.is_some()),
-                ],
-            ) {
+            let local = navigation::link_location(t.doc.path.as_deref(), &link);
+            let mut items = vec![(1, tr("打开链接", "Open link"), true)];
+            if local.is_some() {
+                items.push((5, tr("在资源管理器中显示", "Show in Explorer"), true));
+            }
+            items.extend([
+                (2, tr("复制链接地址", "Copy address"), true),
+                (3, tr("复制选中文字", "Copy text"), b > a),
+                (4, tr("编辑链接…", "Edit link…"), editable && span.is_some()),
+            ]);
+            match context(self.hwnd, p, &items) {
                 1 => self.follow(&link),
                 2 => {
                     operations::copy_text(self.hwnd, &link);
@@ -404,6 +405,16 @@ impl App {
                     send(h, WM_COPY, 0, 0);
                 }
                 4 => self.edit_element(span),
+                5 => {
+                    if let Some(path) = local
+                        && !show_in_folder(&path)
+                    {
+                        self.notify(tr(
+                            "无法在资源管理器中显示该文件。",
+                            "Could not show this file in Explorer.",
+                        ));
+                    }
+                }
                 _ => (),
             }
             return true;

@@ -148,8 +148,8 @@ impl App {
         left += s(17);
         let hint = self
             .control_hint()
-            .or_else(|| self.link_hint.clone())
             .or_else(|| self.history.notice.as_ref().map(|(s, _)| s.clone()))
+            .or_else(|| self.link_hint.clone())
             .or_else(|| {
                 (self.prefs.quick_hint && t.doc.path.is_none() && t.doc.text.is_empty()).then(
                     || {

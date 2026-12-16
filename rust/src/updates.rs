@@ -432,13 +432,37 @@ mod tests {
             assert!(manifest(invalid.as_bytes(), "1.6.0").is_none());
         }
     }
+    fn verify_upgrade(bytes: &[u8]) -> Package {
+        let Some(ResultState::Download(p)) = manifest(bytes, "2.0.0") else {
+            panic!("manifest did not identify an upgrade from 2.0.0")
+        };
+        assert_eq!(
+            manifest(bytes, "1.6.0"),
+            Some(ResultState::Download(p.clone()))
+        );
+        assert_eq!(
+            manifest(bytes, &p.version.to_string()),
+            Some(ResultState::Current)
+        );
+        p
+    }
+
+    #[test]
+    #[ignore = "requires the packaged stable release"]
+    fn packaged_feed() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../release/Inkdown-{VERSION}"));
+        let p = verify_upgrade(&std::fs::read(dir.join("latest.yml")).unwrap());
+        assert_eq!(p.version, Version::parse(VERSION).unwrap());
+        let installer = std::fs::read(dir.join(format!("Inkdown-Setup-{VERSION}.exe"))).unwrap();
+        assert!(p.valid(&installer));
+    }
+
     #[test]
     #[ignore = "requires the published GitHub release"]
     fn production_feed() {
         let bytes = network::latest_manifest().expect("cannot load latest.yml");
-        let Some(ResultState::Download(p)) = manifest(&bytes, "1.6.0") else {
-            panic!("manifest did not identify stable upgrade")
-        };
+        let p = verify_upgrade(&bytes);
         assert!(p.version >= Version::parse(VERSION).unwrap());
         assert!(p.download().is_some());
         eprintln!(

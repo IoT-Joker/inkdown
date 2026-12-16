@@ -59,7 +59,7 @@ impl Spread {
             }
         }
     }
-    pub fn layout(&mut self, left: HWND, area: RECT, width: i32, margin: i32, pct: i32, bg: u32) {
+    pub fn layout(&mut self, left: HWND, area: RECT, width: i32, bg: u32) {
         self.area = area;
         self.width = width;
         self.seam = 0;
@@ -67,8 +67,6 @@ impl Spread {
         for (hwnd, y) in [(left, 0), (self.right, -height)] {
             send(hwnd, WM_USER + 67, 0, rgb(bg) as isize);
             position(hwnd, 0, y, width, 2 * height);
-            send(hwnd, EM_SETMARGINS, 3, (margin | (margin << 16)) as isize);
-            zoom(hwnd, pct);
         }
         self.cut(left, height);
     }

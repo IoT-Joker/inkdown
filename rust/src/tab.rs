@@ -57,7 +57,10 @@ pub struct Tab {
     last_selection: (HWND, i32, i32),
     last_top: (i32, i32),
     wrapped: Option<bool>,
-    frame: Option<([i32; 7], Mode, bool)>,
+    frame: Option<([i32; 5], Mode, bool)>,
+    dpi: i32,
+    zoom: i32,
+    view_margin: i32,
     width: i32,
     dark: bool,
     needs_render: bool,
@@ -102,6 +105,9 @@ impl Tab {
             width: 0,
             wrapped: None,
             frame: None,
+            dpi: 96,
+            zoom: 100,
+            view_margin: 0,
             dark: false,
             needs_render: true,
             notify_changed: false,
@@ -211,14 +217,14 @@ impl Tab {
                 area.top,
                 area.right,
                 area.bottom,
-                dpi,
-                pct,
                 self.prefs.theme as i32,
             ],
             self.mode,
             self.dual,
         );
-        if self.frame == Some(frame)
+        let scale_changed = (self.dpi, self.zoom) != (dpi, pct);
+        if !scale_changed
+            && self.frame == Some(frame)
             && !self.needs_render
             && (self.mode == Mode::Source || !self.preview_stale)
         {
@@ -240,10 +246,9 @@ impl Tab {
             }
             return;
         }
-        let scale_changed = self
-            .frame
-            .is_some_and(|(f, _, _)| f[4] != dpi || f[5] != pct);
         self.frame = Some(frame);
+        self.dpi = dpi;
+        self.zoom = pct;
         let saved = (top(self.edit), top(self.view));
         let s = |v: i32| v * dpi / 96;
         let w = area.right - area.left;
@@ -325,37 +330,30 @@ impl Tab {
         }
         if !self.mode.rendered() {
             position(self.edit, area.left, area.top, edit_w, h);
-            let margin = s(21);
-            send(
-                self.edit,
-                EM_SETMARGINS,
-                3,
-                (margin | (margin << 16)) as isize,
-            );
-            zoom(self.edit, pct);
+            zoom(self.edit, pct, s(21));
         } else {
             hide(self.edit);
         }
         if let Some(spread) = &mut self.spread {
-            spread.layout(self.view, area, view_w, space, pct, bg);
+            spread.layout(self.view, area, view_w, bg);
         } else if self.mode != Mode::Source {
             position(self.view, area.right - view_w, area.top, view_w, h);
-            send(
-                self.view,
-                EM_SETMARGINS,
-                3,
-                (space | (space << 16)) as isize,
-            );
-            zoom(self.view, pct);
         } else {
             hide(self.view);
         }
         self.preview_stale |=
             (self.page.sized && (self.width != width || scale_changed)) || self.dark != dark;
         self.width = width;
+        self.view_margin = space;
         self.dark = dark;
         if self.needs_render || (self.mode != Mode::Source && self.preview_stale) {
             self.render();
+        } else if self.mode != Mode::Source {
+            // A cached preview may have been hidden during source-only zoom.
+            zoom(self.view, pct, space);
+            if let Some(spread) = &self.spread {
+                zoom(spread.right, pct, space);
+            }
         }
         if !self.mode.rendered() {
             jump(self.edit, saved.0);
@@ -414,8 +412,7 @@ impl Tab {
     }
 
     pub fn pixels_per_twip(&self) -> f64 {
-        self.frame
-            .map_or(1. / 15., |(f, _, _)| f[4] as f64 * f[5] as f64 / 144000.)
+        self.dpi as f64 * self.zoom as f64 / 144000.
     }
     pub fn render(&mut self) {
         self.needs_render = false;
@@ -433,6 +430,8 @@ impl Tab {
             if !stream(view, &self.page.rtf) {
                 set_text(view, &self.doc.text);
             }
+            // Streaming RTF resets the native zoom, including on deferred renders.
+            zoom(view, self.zoom, self.view_margin);
             select(view, a, b);
             jump(view, cp);
             send(view, WM_SETREDRAW, 1, 0);

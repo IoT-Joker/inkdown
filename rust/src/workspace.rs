@@ -923,14 +923,16 @@ fn ask_name(owner: HWND, title: &str, initial: &str, en: bool) -> Option<String>
     });
     result
 }
-pub fn show_in_folder(path: &Path) {
+pub fn show_in_folder(path: &Path) -> bool {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     unsafe {
         let id = ILCreateFromPathW(wide(&display(path)).as_ptr());
-        if !id.is_null() {
-            SHOpenFolderAndSelectItems(id, 0, null(), 0);
-            CoTaskMemFree(id.cast());
+        if id.is_null() {
+            return false;
         }
+        let result = SHOpenFolderAndSelectItems(id, 0, null(), 0);
+        CoTaskMemFree(id.cast());
+        result >= 0
     }
 }
 impl App {

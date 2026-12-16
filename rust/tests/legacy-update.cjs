@@ -1,7 +1,7 @@
 'use strict'
 
 // node rust/tests/legacy-update.cjs [--live]
-// Local input: release/Inkdown-2.0.0/{latest.yml,Inkdown-Setup-2.0.0.exe}.
+// Local input is the stable release directory for the version in Cargo.toml.
 // Only --live contacts GitHub. Both modes download into a disposable E: cache.
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -15,7 +15,9 @@ const { GitHubProvider } = require('electron-updater/out/providers/GitHubProvide
 
 const electron = process.versions.electron ? require('electron').app : null
 const live = process.argv.includes('--live')
-const version = '2.0.0'
+const cargo = fs.readFileSync(join(__dirname, '../Cargo.toml'), 'utf8')
+const version = /^version = "(\d+\.\d+\.\d+)"$/m.exec(cargo)?.[1]
+assert(version, 'Expected a stable release version in Cargo.toml')
 const tag = `v${version}`
 const setup = `Inkdown-Setup-${version}.exe`
 const release = join(__dirname, '../../release', `Inkdown-${version}`)

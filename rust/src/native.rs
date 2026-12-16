@@ -335,8 +335,12 @@ pub fn hit(h: HWND, mut point: POINT) -> i32 {
     }
     send(h, WM_USER + 39, 0, (&point as *const POINT) as isize) as i32
 }
-pub fn zoom(h: HWND, pct: i32) {
+pub fn zoom(h: HWND, pct: i32, margin_px: i32) {
     send(h, WM_USER + 225, pct as usize, 100);
+    // RichEdit scales both margins with the text. Set them in unzoomed
+    // pixels after changing the scale so the visible column stays put.
+    let margin = (margin_px * 100 + pct / 2) / pct;
+    send(h, EM_SETMARGINS, 3, (margin | (margin << 16)) as isize);
 }
 
 // IME begin/end can arrive via SendMessage, bypassing the message loop.

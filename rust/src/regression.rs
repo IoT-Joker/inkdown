@@ -904,6 +904,149 @@ fn dual_pages_stay_inside_document_when_theme_changes() {
     });
 }
 
+// Inspect the advance on screen. The status and the source control can both
+// have the right zoom while RichEdit displays the preview at its default size.
+fn run_width(h: HWND, run: &str) -> i32 {
+    let text = raw_text(h);
+    let start = editing::units(&text[..text.find(run).unwrap()]);
+    let at = |cp: i32| {
+        let mut p = POINT::default();
+        assert!(
+            send(
+                h,
+                WM_USER + 38,
+                (&mut p as *mut POINT) as usize,
+                cp as isize
+            ) >= 0
+        );
+        p
+    };
+    let a = at(start);
+    let b = at(start + editing::units(run));
+    assert_eq!(a.y, b.y, "{run} should fit on one line");
+    assert!(b.x > a.x);
+    b.x - a.x
+}
+
+#[test]
+fn zoom_keeps_the_reading_column_width() {
+    with_hidden_parent(|parent| unsafe {
+        let mut app = fixture(parent);
+        app.prefs.column = 620;
+        for table in ["\n\n| A | B |\n|---|---|\n| 1 | 2 |", ""] {
+            let mut doc = document::Doc::untitled(false);
+            doc.text = format!("{}{table}", "正文中文".repeat(60));
+            app.add(doc, Mode::Read);
+            let h = app.active().unwrap().view;
+            let start = || {
+                let mut p = POINT::default();
+                send(h, WM_USER + 38, (&mut p as *mut POINT) as usize, 0);
+                p.x
+            };
+            let x = start();
+            let len = send(h, EM_LINELENGTH, 0, 0);
+            for pct in [150, 100, 80, 200, 100] {
+                app.change_zoom(pct - app.zoom, None);
+                assert!(
+                    (start() - x).abs() <= 2,
+                    "{pct}% left margin {x} -> {}",
+                    start()
+                );
+                if pct == 100 {
+                    // A vertical scrollbar can change the line by one glyph.
+                    assert!((send(h, EM_LINELENGTH, 0, 0) - len).abs() <= 2);
+                }
+            }
+        }
+        DeleteObject(app.search_font);
+    });
+}
+
+#[test]
+fn zoom_scales_rendered_text_even_with_tables() {
+    with_hidden_parent(|parent| unsafe {
+        let mut app = fixture(parent);
+        let mut doc = document::Doc::untitled(false);
+        doc.text = "# 中文标题样例\n\n普通段落文字\n\n```c\nint value;\n```\n\n| 名称 | 值 |\n|---|---|\n| 表格内容示例 | 1 |\n\n后续正文文本".into();
+        app.add(doc, Mode::Read);
+        let runs = ["中文标题", "普通段落", "int ", "表格内容", "后续正文"];
+        let h = app.active().unwrap().view;
+        let base = runs.map(|run| run_width(h, run));
+        for pct in [110, 150, 200, 100, 80, 60, 100] {
+            let steps = (pct - app.zoom) / 10;
+            app.zoom_wheel(steps * WHEEL_DELTA as i32, POINT::default());
+            for (run, normal) in runs.into_iter().zip(base) {
+                let actual = run_width(h, run);
+                // GDI rounds glyph widths to whole pixels.
+                assert!(
+                    (100 * actual - pct * normal).abs() <= 600,
+                    "{run} at {pct}%: {normal} -> {actual}"
+                );
+            }
+        }
+        DeleteObject(app.search_font);
+    });
+}
+
+#[test]
+fn zoom_survives_preview_refresh_in_each_view() {
+    with_hidden_parent(|parent| unsafe {
+        let mut app = fixture(parent);
+        let mut doc = document::Doc::untitled(false);
+        doc.text = "正文示例文字\n\n| A | B |\n|---|---|\n| 1 | 2 |".into();
+        app.add(doc, Mode::Read);
+        let base = run_width(app.active().unwrap().view, "正文示例");
+        app.change_zoom(50, None);
+        for (mode, dual) in [
+            (Mode::Read, true),
+            (Mode::Split, false),
+            (Mode::Live, false),
+        ] {
+            app.dual = dual;
+            app.change(mode);
+            app.layout();
+            let t = app.tab().unwrap();
+            // Live input can invalidate cached layout before the edit timer renders.
+            if mode == Mode::Live {
+                t.invalidate();
+            }
+            t.render();
+            for h in std::iter::once(t.view).chain(t.spread.as_ref().map(|s| s.right)) {
+                let actual = run_width(h, "正文示例");
+                assert!(
+                    (actual - base * 3 / 2).abs() <= 4,
+                    "{mode:?} after refresh: {base} -> {actual}"
+                );
+            }
+        }
+        DeleteObject(app.search_font);
+    });
+}
+
+#[test]
+fn zoom_from_source_applies_to_cached_preview() {
+    with_hidden_parent(|parent| unsafe {
+        let mut app = fixture(parent);
+        let mut doc = document::Doc::untitled(false);
+        doc.text = "正文示例文字".into();
+        app.add(doc, Mode::Read);
+        let normal = run_width(app.active().unwrap().view, "正文示例");
+        app.change(Mode::Source);
+        let code = run_width(app.active().unwrap().edit, "正文示例");
+        app.change_zoom(50, None);
+        app.change(Mode::Split);
+        let tab = app.active().unwrap();
+        for (h, base) in [(tab.edit, code), (tab.view, normal)] {
+            let actual = run_width(h, "正文示例");
+            assert!(
+                (actual - base * 3 / 2).abs() <= 4,
+                "from source: {base} -> {actual}"
+            );
+        }
+        DeleteObject(app.search_font);
+    });
+}
+
 #[test]
 fn synchronous_wheel_zooms_the_document_in_every_view() {
     with_hidden_parent(|parent| unsafe {
@@ -970,6 +1113,9 @@ fn pointer_zoom_preserves_document_position_and_ignores_partial_ticks() {
         let mut app = fixture(parent);
         let mut doc = document::Doc::untitled(false);
         doc.text=(0..640).map(|n|format!("## Heading {n}\n\n测试段落 {n} 1234 🙂 TEST text and words for wheel anchor.\n\n")).collect();
+        // Include a width-dependent block so zoom needs to stream the whole preview.
+        doc.text
+            .push_str("\n| Name | Value |\n|---|---|\n| Size | 123 |\n");
         app.add(doc, Mode::Read);
         for (mode, dual, right) in [
             (Mode::Read, false, false),
