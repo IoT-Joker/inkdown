@@ -1,16 +1,16 @@
-# Inkdown 2.0.1
+# Inkdown 2.0.2
 
 Windows x64 原生正式版。窗口、文档管理、Markdown 处理、图表与导出逻辑使用 Rust 编写。界面使用系统自带的 Win32、GDI 和 RichEdit。运行时无需 Electron、WebView、Node.js、Java 或 Rust 工具链。
 
 ## 安装与启动
 
-原版用户请保存正在编辑的文档，在“帮助 → 检查更新”中下载 2.0.1，然后选择安装并退出其他 Inkdown 窗口。升级沿用注册的安装目录、开始菜单和桌面入口，文件管理器仍可使用原来的打开方式。安装程序不会清空目录，也不主动卸载原版，旧版运行库可能留在安装目录中。
+原版用户请保存正在编辑的文档，在“帮助 → 检查更新”中下载 2.0.2，然后选择安装并退出其他 Inkdown 窗口。升级沿用注册的安装目录、开始菜单和桌面入口，文件管理器仍可使用原来的打开方式。安装程序不会清空目录，也不主动卸载原版，旧版运行库可能留在安装目录中。
 
-手动安装请到 [GitHub 正式发布页](https://github.com/IoT-Joker/inkdown/releases/tag/v2.0.1) 下载 `Inkdown-Setup-2.0.1.exe`。曾使用 beta.1 的用户也可运行同内容的 `Inkdown-Rust-Setup-2.0.1.exe`，安装后从 Inkdown 启动。原测试版的独立快捷方式仍指向测试版。安装包和程序尚未签名，可用 `Get-FileHash` 比对发布页提供的 SHA256SUMS.txt。
+手动安装请到 [GitHub 正式发布页](https://github.com/IoT-Joker/inkdown/releases/tag/v2.0.2) 下载 `Inkdown-Setup-2.0.2.exe`。曾使用 beta.1 的用户也可运行同内容的 `Inkdown-Rust-Setup-2.0.2.exe`，安装后从 Inkdown 启动。原测试版的独立快捷方式仍指向测试版。安装包和程序尚未签名，可用 `Get-FileHash` 比对发布页提供的 SHA256SUMS.txt。
 
 日常使用请从开始菜单、桌面快捷方式或已关联的 Markdown 文件启动，直接运行 `Inkdown.exe`，无需运行批处理脚本。首次运行从网上下载的未签名安装包时，Windows 可能提示未知发布者。
 
-免安装可单独运行 `Inkdown-2.0.1.exe`。源码开发使用 `rust\build.cmd` 构建，直接运行 `rust\dist\Inkdown.exe`。项目根目录的 [启动 Inkdown Rust.bat](../启动%20Inkdown%20Rust.bat) 仅在没有 EXE 时构建。
+免安装可单独运行 `Inkdown-2.0.2.exe`。源码开发使用 `rust\build.cmd` 构建，直接运行 `rust\dist\Inkdown.exe`。项目根目录的 [启动 Inkdown Rust.bat](../启动%20Inkdown%20Rust.bat) 仅在没有 EXE 时构建。
 
 在项目根目录的 PowerShell 里可以一次打开两份示例。
 

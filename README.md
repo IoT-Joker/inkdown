@@ -1,8 +1,8 @@
 # Inkdown
 
-## Inkdown 2.0.1 · Windows x64
+## Inkdown 2.0.2 · Windows x64
 
-Inkdown 2.0 使用 Rust 原生界面。[下载正式安装包](https://github.com/IoT-Joker/inkdown/releases/download/v2.0.1/Inkdown-Setup-2.0.1.exe) · [发布页与校验值](https://github.com/IoT-Joker/inkdown/releases/latest) · [使用说明](rust/README.md) · [功能对照](rust/MAP.md)
+Inkdown 2.0 使用 Rust 原生界面。[下载正式安装包](https://github.com/IoT-Joker/inkdown/releases/download/v2.0.2/Inkdown-Setup-2.0.2.exe) · [发布页与校验值](https://github.com/IoT-Joker/inkdown/releases/latest) · [使用说明](rust/README.md) · [功能对照](rust/MAP.md)
 
 1.x 已安装用户请先保存文档。在「帮助 → 检查更新」中下载并安装，退出其他 Inkdown 窗口。安装器沿用原目录和打开方式，首次启动会迁移兼容设置、最近文档、标签及阅读位置。原版未保存的草稿不会自动导入。使用过测试版时，保留测试版偏好并合并历史记录。
 

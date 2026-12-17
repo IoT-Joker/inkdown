@@ -484,24 +484,50 @@ impl Tab {
         self.future.clear();
         self.push_place(self.place(), false);
     }
-    pub fn goto(&mut self, i: usize) {
+    pub fn goto(&mut self, mut i: usize) {
         self.clear_locator();
-        if i >= self.page.outline.len() {
+        let Some(clicked) = self.page.outline.get(i) else {
             return;
+        };
+        // Settle deferred edits before navigating. Otherwise the next edit
+        // timer can re-render and scroll back to the previous caret.
+        if self.pending_input() || self.needs_render {
+            let (anchor, source) = (clicked.anchor.clone(), clicked.source);
+            self.flush();
+            if self.needs_render || (self.mode != Mode::Source && self.preview_stale) {
+                self.render();
+            }
+            // A pending source edit can insert a heading before the clicked
+            // row. A renamed heading can still be at the same source offset.
+            let outline = &self.page.outline;
+            if let Some(index) = outline.iter().position(|h| h.anchor == anchor) {
+                i = index;
+            } else if outline.get(i).is_none_or(|h| h.source != source) {
+                self.scroll_acknowledge();
+                return;
+            }
         }
         self.remember();
         let hd = &self.page.outline[i];
         focus(self.active());
-        if !self.mode.rendered() {
+        if self.mode == Mode::Live {
+            select(self.view, hd.view, hd.view);
+        } else if !self.mode.rendered() {
             select(self.edit, hd.source, hd.source);
         }
         if self.source_ready {
             jump(self.edit, hd.source);
         }
-        jump(self.view, hd.view);
+        if self.mode != Mode::Source {
+            jump(self.view, hd.view);
+            // A wheel scroll can leave a partial line at the top. RichEdit's
+            // relative line scroll alone may then skip over the heading.
+            place_at_y(self.view, hd.view, 0);
+        }
         self.last_top = (top(self.edit), top(self.view));
         self.chapter = Some(i);
         self.sync_pages(true);
+        self.update_selection(false);
     }
     pub fn visit(&mut self, place: Place) {
         if self.mode != place.mode {
@@ -520,6 +546,7 @@ impl Tab {
             self.chapter = Some(i);
         }
         self.restore_focus();
+        self.update_selection(false);
     }
     pub fn track(&mut self) {
         let read = self.mode.rendered();
@@ -660,26 +687,35 @@ impl Tab {
             repaint |= old != self.chapter;
         }
         self.sync_pages(false);
+        repaint |= self.update_selection(true);
+        repaint | std::mem::take(&mut self.notify_changed)
+    }
+
+    // Explicit navigation owns the viewport. Record its selection now so
+    // typewriter mode only follows the next user-driven caret change.
+    fn update_selection(&mut self, follow_caret: bool) -> bool {
         let mut active = unsafe { GetFocus() };
         if !self.is_view(active) && active != self.edit {
             active = self.active();
         }
         let (a, b) = selection(active);
-        if self.last_selection != (active, a, b) {
-            if self.typewriter
-                && self.mode != Mode::Read
-                && a == b
-                && active == self.active()
-                && unsafe { GetFocus() } == active
-            {
-                center(active, a);
-            }
-            self.last_selection = (active, a, b);
-            let selected = (b > a).then(|| selected_words(active, b - a));
-            repaint |= self.selected != selected;
-            self.selected = selected;
+        if self.last_selection == (active, a, b) {
+            return false;
         }
-        repaint | std::mem::take(&mut self.notify_changed)
+        if follow_caret
+            && self.typewriter
+            && self.mode != Mode::Read
+            && a == b
+            && active == self.active()
+            && unsafe { GetFocus() } == active
+        {
+            center(active, a);
+        }
+        self.last_selection = (active, a, b);
+        let selected = (b > a).then(|| selected_words(active, b - a));
+        let changed = self.selected != selected;
+        self.selected = selected;
+        changed
     }
 }
 impl Drop for Tab {

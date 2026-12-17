@@ -242,6 +242,138 @@ fn live_heading_updates_outline_and_undo() {
 }
 
 #[test]
+fn outline_jump_after_a_table_edit_stays_at_the_clicked_heading() {
+    with_hidden_parent(|parent| {
+        let mut app = fixture(parent);
+        let mut doc = document::Doc::untitled(false);
+        doc.text = format!(
+            "# 开始\n\n{}\n\n## 步骤 12\n\n{}\n\n## 总表\n\n| 参数 | 结果 |\n| --- | --- |\n| 电流 | 待检查 |\n",
+            "前文\n\n".repeat(20),
+            "测试段落\n\n".repeat(45)
+        );
+        let original = doc.text.clone();
+        app.add(doc, Mode::Live);
+        app.action(Action::Goto(2));
+        let h = app.active().unwrap().view;
+        let raw = raw_text(h);
+        let pos = editing::units(&raw[..raw.find("待检查").unwrap()]);
+        select(h, pos, pos + 3);
+        send(h, EM_REPLACESEL, 1, wide("通过").as_ptr() as isize);
+        app.tick();
+        let from = top(h);
+        assert!(app.active().unwrap().pending_input());
+
+        app.action(Action::Goto(1));
+        app.tick();
+        let tab = app.active().unwrap();
+        let heading = tab.page.outline[1].view;
+        assert_eq!(tab.chapter, Some(1));
+        assert_eq!(top(h), heading);
+        assert_eq!(tab.doc.text, original.replace("待检查", "通过"));
+        assert!(!tab.pending_input() && !tab.stale_preview());
+        assert_eq!(selection(h), (heading, heading));
+        app.action(Action::Back);
+        assert_eq!(top(h), from);
+        app.action(Action::Forward);
+        assert_eq!(top(h), heading);
+        app.command("edit:undo");
+        assert_eq!(app.active().unwrap().doc.text, original);
+        unsafe {
+            DeleteObject(app.search_font);
+        }
+    });
+}
+
+#[test]
+fn outline_jump_follows_the_visible_heading_when_source_inserts_a_section() {
+    with_hidden_parent(|parent| {
+        let mut app = fixture(parent);
+        let mut doc = document::Doc::untitled(false);
+        doc.text = format!("# 首节\n\n## 目标\n\n{}", "段落\n\n".repeat(60));
+        app.add(doc, Mode::Split);
+        let edit = app.active().unwrap().edit;
+        select(edit, 0, 0);
+        send(edit, EM_REPLACESEL, 1, wide("# 新增\r\r").as_ptr() as isize);
+        app.action(Action::Goto(1));
+        app.tick();
+        let tab = app.active().unwrap();
+        assert_eq!(tab.chapter, Some(2));
+        assert_eq!(tab.page.outline[2].title, "目标");
+        assert_eq!(top(tab.view), tab.page.outline[2].view);
+        assert_eq!(selection(edit).0, tab.page.outline[2].source);
+        unsafe {
+            DeleteObject(app.search_font);
+        }
+    });
+}
+
+#[test]
+fn outline_jump_keeps_the_heading_visible_after_a_partial_wheel_scroll() {
+    with_hidden_parent(|parent| {
+        let mut app = fixture(parent);
+        app.prefs.font_size = 21;
+        app.prefs.line_height = 170;
+        app.zoom = 80;
+        let mut doc = document::Doc::untitled(false);
+        doc.text = (0..12).map(|i| format!(
+            "## 步骤 {i}\n\n操作说明\n\n| 参数 | 结果 |\n| --- | --- |\n| 电流 | 已检查 |\n\n"
+        )).collect();
+        app.add(doc, Mode::Read);
+        let h = app.active().unwrap().view;
+        let rev = app.active().unwrap().render_revision;
+        for (delta, i) in [(87, 5), (43, 2), (173, 6), (-87, 3)] {
+            scroll_by_pixels(h, delta);
+            app.action(Action::Goto(i));
+            let tab = app.active().unwrap();
+            let y = char_y(h, tab.page.outline[i].view).unwrap();
+            assert!(y.abs() <= 3, "heading {i} landed at y={y}");
+            assert_eq!(tab.render_revision, rev);
+        }
+        unsafe {
+            DeleteObject(app.search_font);
+        }
+    });
+}
+
+#[test]
+fn outline_jump_and_history_take_priority_over_typewriter_recentering() {
+    with_hidden_parent(|parent| {
+        let mut app = fixture(parent);
+        app.typewriter = true;
+        let mut doc = document::Doc::untitled(false);
+        doc.text = (0..20)
+            .map(|i| format!("## 第 {i} 节\n\n{}", "正文\n\n".repeat(6)))
+            .collect();
+        app.add(doc, Mode::Live);
+        for mode in [Mode::Live, Mode::Split, Mode::Source] {
+            app.change(mode);
+            for (action, i) in [
+                (Action::Goto(6), 6),
+                (Action::Goto(12), 12),
+                (Action::Back, 6),
+                (Action::Forward, 12),
+            ] {
+                app.action(action);
+                app.tick();
+                app.tick();
+                let t = app.active().unwrap();
+                let hd = &t.page.outline[i];
+                let cp = if mode == Mode::Live {
+                    hd.view
+                } else {
+                    hd.source
+                };
+                assert_eq!(t.chapter, Some(i), "{mode:?}");
+                assert_eq!(top(t.active()), cp, "{mode:?}");
+            }
+        }
+        unsafe {
+            DeleteObject(app.search_font);
+        }
+    });
+}
+
+#[test]
 fn preview_edits_use_exact_source_only() {
     with_hidden_parent(|parent| {
         let mut app = fixture(parent);

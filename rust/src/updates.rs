@@ -436,10 +436,12 @@ mod tests {
         let Some(ResultState::Download(p)) = manifest(bytes, "2.0.0") else {
             panic!("manifest did not identify an upgrade from 2.0.0")
         };
-        assert_eq!(
-            manifest(bytes, "1.6.0"),
-            Some(ResultState::Download(p.clone()))
-        );
+        for installed in ["1.6.0", "2.0.1"] {
+            assert_eq!(
+                manifest(bytes, installed),
+                Some(ResultState::Download(p.clone()))
+            );
+        }
         assert_eq!(
             manifest(bytes, &p.version.to_string()),
             Some(ResultState::Current)

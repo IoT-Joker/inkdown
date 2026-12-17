@@ -1,6 +1,6 @@
 [package]
 name = "inkdown"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2024"
 description = "Inkdown for Windows — native Rust Markdown reader and editor"
 
